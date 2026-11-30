@@ -1,35 +1,53 @@
 <script setup lang="ts">
-import { computed, ref, toRaw, watch } from 'vue'
-import { onBeforeRouteLeave, useRoute } from 'vue-router'
+import { computed, ref, toRaw, useTemplateRef, watch } from 'vue'
+import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute } from 'vue-router'
 import { useToast } from '@nuxt/ui/composables/useToast'
 import type { Connection, XYPosition } from '@xyflow/vue'
 import {
   busyPolicies,
+  changeKey,
   createNode,
+  executionEntries,
+  inputOf,
   instantiateComponent,
+  isEntry,
   isTrigger,
   nodeNames,
   sites,
   validateConnections,
+  validateWorkflow,
   workflowSchema,
   type FlowEdge,
   type FlowNode,
   type NodeComponent,
   type Workflow
 } from '../../../shared/workflow'
-import { copy, dateTime, desktop, errorMessage, nodeDragType, nodeIcons, useDesktop } from '../model'
+import { builtinWorkflow, builtinWorkflows } from '../../../shared/builtin-workflows'
+import {
+  copy,
+  dateTime,
+  desktop,
+  errorMessage,
+  nodeDragKey,
+  nodeDragType,
+  useDesktop,
+  type LibraryNode
+} from '../model'
+import { nodeIcons, nodeTones } from '../node-icons'
 import FlowCanvas from '../components/FlowCanvas.vue'
 import NodeConfig from '../components/NodeConfig.vue'
+import RunEntryDialog from '../components/RunEntryDialog.vue'
 
 const route = useRoute()
 const store = useDesktop()
 const toast = useToast()
-const saved = computed(() => store.data?.workflows.find((flow) => flow.id === route.params.id))
-const sample = computed(() => store.data?.samples[String(route.params.id)])
+const builtin = computed(() => builtinWorkflow(String(route.params.id)))
+const saved = computed(() => builtin.value ?? store.data?.workflows.find((flow) => flow.id === route.params.id))
 const draft = ref<Workflow>()
+const flowCanvas = useTemplateRef<InstanceType<typeof FlowCanvas>>('flowCanvas')
 const selection = ref<{ nodes: string[]; edges: string[] }>({ nodes: [], edges: [] })
 const previewType = ref<FlowNode['type']>()
-const draggedType = ref<FlowNode['type']>()
+const draggedNode = ref<LibraryNode>()
 const pending = ref<'save' | 'enable' | 'disable' | 'run' | 'component' | 'reload' | 'revise'>()
 const componentDraft = ref<{ name: string; node: FlowNode }>()
 const aiOpen = ref(false)
@@ -39,6 +57,7 @@ const aiReady = computed(() => {
   return Boolean(settings?.aiUrl && settings.aiModel && settings.hasAiKey)
 })
 const busy = computed(() => pending.value !== undefined)
+const locked = computed(() => busy.value || Boolean(builtin.value))
 const nameError = ref('')
 const dirty = computed(() =>
   Boolean(draft.value && saved.value && JSON.stringify(draft.value) !== JSON.stringify(saved.value))
@@ -48,17 +67,26 @@ const node = computed(() =>
     ? draft.value?.nodes.find((node) => node.id === selection.value.nodes[0])
     : undefined
 )
+const sample = computed(() =>
+  node.value?.type === 'ip' ? store.data?.samples[changeKey(String(route.params.id), node.value.id)] : undefined
+)
 const preview = computed(() => previewType.value && createNode(previewType.value, '', 0, 0))
+const hasEntry = computed(() => draft.value?.nodes.some(isEntry))
 const hasTrigger = computed(() => draft.value?.nodes.some(isTrigger))
-const canRun = computed(() => (saved.value?.enabled ? saved.value.nodes.some(isTrigger) : hasTrigger.value))
+const runSaved = computed(() => Boolean(saved.value && (saved.value.enabled || !dirty.value)))
+const runGraph = computed(() => (runSaved.value ? saved.value : draft.value))
+const canRun = computed(() => Boolean(runGraph.value && executionEntries(runGraph.value).length))
+const runChoice = ref<{ flow: Workflow; saved: boolean }>()
+const previewInputs = ref('{}')
+const inputDialog = ref(false)
 const libraryGroups = [
-  { label: '触发器', types: ['manual', 'interval', 'ip', 'fileWatch', 'httpPoll', 'system'] },
-  { label: '逻辑', types: ['condition', 'delay', 'data'] },
-  { label: '操作', types: ['http', 'notification', 'fileRead', 'fileWrite', 'llm'] }
+  { label: '触发器', types: ['manual', 'interval', 'fileWatch', 'system'] },
+  { label: '输入与输出', types: ['input', 'output'] },
+  { label: '逻辑', types: ['condition', 'parallel', 'delay', 'data', 'extract', 'vote', 'valueChange'] },
+  { label: '操作', types: ['httpPoll', 'http', 'notification', 'fileRead', 'fileWrite', 'llm'] }
 ] as const
 const nodeUses: Partial<Record<FlowNode['type'], string>> = {
   manual: '点击「手动运行」时执行流程。',
-  ip: '轮询所选站点，检测到现在的公网 IPv4 与之前不同时执行流程。',
   condition: '比较上游字段的值，根据结果走「是」或「否」分支。',
   delay: '等待设定的秒数，再执行下一个节点。',
   data: '设置一个 JSON 值，供下游节点引用。',
@@ -85,15 +113,18 @@ watch(
   { immediate: true }
 )
 
-onBeforeRouteLeave(
-  async () =>
+function canNavigate(): boolean | Promise<boolean> {
+  return (
     !dirty.value ||
-    (await askConfirm({
+    askConfirm({
       title: '未保存的修改',
       description: '当前流程有未保存的修改，离开后修改将丢失，确定离开？',
       confirmLabel: '离开'
-    }))
-)
+    })
+  )
+}
+onBeforeRouteLeave(canNavigate)
+onBeforeRouteUpdate(canNavigate)
 
 function select(id: string): void {
   previewType.value = undefined
@@ -112,29 +143,47 @@ function updateSelection(current: typeof selection.value): void {
 
 function canAdd(type: FlowNode['type']): boolean {
   const flow = draft.value
-  const isTriggerType = isTrigger({ type })
-  return Boolean(flow && !busy.value && !(isTriggerType && hasTrigger.value))
+  if (!flow || locked.value || type === 'ip') return false
+  if (type === 'input') return !hasEntry.value
+  if (isTrigger({ type })) return !inputOf(flow)
+  if (type === 'output') return !flow.nodes.some((node) => node.type === type)
+  return true
 }
 
-function startDrag(event: DragEvent, type: FlowNode['type']): void {
+function startDrag(event: DragEvent, source: LibraryNode): void {
+  const type = typeof source === 'string' ? source : source.config.type
   if (!event.dataTransfer || !canAdd(type)) {
     event.preventDefault()
     return
   }
-  draggedType.value = type
+  draggedNode.value = source
   event.dataTransfer.effectAllowed = 'copy'
-  event.dataTransfer.setData(nodeDragType, type)
+  event.dataTransfer.setData(nodeDragType, nodeDragKey(source))
 }
 
-function addNode(source: FlowNode['type'] | NodeComponent, position?: XYPosition): void {
+function addNode(source: LibraryNode, position?: XYPosition): void {
   const type = typeof source === 'string' ? source : source.config.type
   const flow = draft.value
   if (!flow || !canAdd(type)) return
-  const index = flow.nodes.length
+  const output = flow.nodes.find((item) => item.type === 'output')
+  const existing = output ? flow.nodes.filter((item) => item !== output) : flow.nodes
+  const index = existing.length
+  const addingInput = type === 'input'
   const x =
-    position?.x ?? (index ? flow.nodes.reduce((rightmost, node) => Math.max(rightmost, node.x), -Infinity) + 235 : 0)
+    position?.x ??
+    (addingInput
+      ? flow.nodes.reduce((leftmost, item) => Math.min(leftmost, item.x - 235), 0)
+      : index
+        ? existing.reduce((rightmost, item) => Math.max(rightmost, item.x), -Infinity) + 235
+        : 0)
   const y = position?.y ?? (index > 0 && index % 3 === 0 ? 125 : 0)
+  if (!position && output && output.x < x + 235) output.x = x + 235
   const id = type + '-' + crypto.randomUUID().slice(0, 8)
+  if (addingInput) {
+    const incoming = new Set(flow.edges.map(({ to }) => to))
+    const entries = flow.nodes.filter((item) => !incoming.has(item.id))
+    if (entries.length === 1) flow.edges.push({ id: crypto.randomUUID(), from: id, to: entries[0].id, port: 'next' })
+  }
   flow.nodes.push(
     typeof source === 'string' ? createNode(type, id, x, y) : instantiateComponent(toRaw(source), id, x, y)
   )
@@ -143,7 +192,7 @@ function addNode(source: FlowNode['type'] | NodeComponent, position?: XYPosition
 
 function connect(connection: Connection): void {
   const flow = draft.value
-  if (!flow || busy.value) return
+  if (!flow || locked.value) return
   const edge: FlowEdge = {
     id: crypto.randomUUID(),
     from: connection.source,
@@ -159,7 +208,7 @@ function connect(connection: Connection): void {
 }
 
 function move(positions: { id: string; x: number; y: number }[]): void {
-  if (!draft.value || busy.value) return
+  if (!draft.value || locked.value) return
   for (const point of positions) {
     const current = draft.value.nodes.find((item) => item.id === point.id)
     if (current) Object.assign(current, point)
@@ -167,12 +216,12 @@ function move(positions: { id: string; x: number; y: number }[]): void {
 }
 
 function changeNode(updated: FlowNode): void {
-  if (!draft.value || busy.value) return
+  if (!draft.value || locked.value) return
   draft.value.nodes = draft.value.nodes.map((item) => (item.id === updated.id ? updated : item))
 }
 
 function openComponentDialog(current: FlowNode): void {
-  if (busy.value) return
+  if (locked.value) return
   componentDraft.value = { name: current.name?.trim() || nodeNames[current.type], node: copy(current) }
 }
 
@@ -197,23 +246,40 @@ async function saveComponent(): Promise<void> {
 }
 
 function removeSelection({ nodes, edges } = selection.value): void {
-  if (!draft.value || busy.value) return
-  draft.value.nodes = draft.value.nodes.filter((node) => !nodes.includes(node.id))
+  if (!draft.value || locked.value) return
+  const removed = new Set(nodes)
+  draft.value.nodes = draft.value.nodes.filter((node) => !removed.has(node.id))
   draft.value.edges = draft.value.edges.filter(
-    (edge) => !edges.includes(edge.id) && !nodes.includes(edge.from) && !nodes.includes(edge.to)
+    (edge) => !edges.includes(edge.id) && !removed.has(edge.from) && !removed.has(edge.to)
   )
   select('')
 }
 
-async function perform(action: 'save' | 'enable' | 'disable' | 'run'): Promise<void> {
-  if (!draft.value || busy.value) return
-  const runSaved = action === 'run' && saved.value?.enabled
-  if (action !== 'disable' && !runSaved && !draft.value.name.trim()) {
+async function perform(
+  action: 'save' | 'enable' | 'disable' | 'run',
+  withInputs = false,
+  selection?: { flow: Workflow; saved: boolean; entryNodeId: string }
+): Promise<void> {
+  if (!draft.value || locked.value) return
+  const target = action === 'run' ? (selection?.flow ?? runGraph.value) : draft.value
+  if (!target || target.id !== draft.value.id) return
+  const useSaved = action === 'run' && (selection?.saved ?? runSaved.value)
+  if (action === 'run' && !selection && executionEntries(target).length > 1) {
+    runChoice.value = { flow: copy(target), saved: useSaved }
+    return
+  }
+  const fields = inputOf(target)?.fields ?? []
+  if (action === 'run' && fields.length && !withInputs) {
+    previewInputs.value = JSON.stringify(Object.fromEntries(fields.map(({ key }) => [key, null])), null, 2)
+    inputDialog.value = true
+    return
+  }
+  if (action !== 'disable' && !useSaved && !target.name.trim()) {
     nameError.value = '请输入流程名称'
     return
   }
   pending.value = action
-  const snapshot = copy(draft.value)
+  const snapshot = copy(target)
   try {
     if (action === 'save' || (action === 'enable' && dirty.value)) {
       await desktop.save(snapshot)
@@ -227,8 +293,17 @@ async function perform(action: 'save' | 'enable' | 'disable' | 'run'): Promise<v
       await store.refresh()
     }
     if (action === 'run') {
-      const { id, name, nodes, edges } = snapshot
-      await desktop.run(id, runSaved ? undefined : { name, nodes, edges })
+      const { id, name, kind, nodes, edges } = snapshot
+      const inputs: unknown = withInputs ? JSON.parse(previewInputs.value) : undefined
+      if (withInputs && (!inputs || typeof inputs !== 'object' || Array.isArray(inputs)))
+        throw new Error('运行参数需要 JSON 对象')
+      await desktop.run(
+        id,
+        useSaved ? undefined : { name, kind, nodes, edges },
+        inputs as Record<string, unknown> | undefined,
+        selection?.entryNodeId
+      )
+      inputDialog.value = false
       await store.refresh()
     }
   } catch (cause) {
@@ -236,6 +311,11 @@ async function perform(action: 'save' | 'enable' | 'disable' | 'run'): Promise<v
   } finally {
     pending.value = undefined
   }
+}
+
+function runFrom(entryNodeId: string): void {
+  const choice = runChoice.value
+  if (choice) void perform('run', false, { ...choice, entryNodeId })
 }
 
 async function reloadWorkflow(): Promise<void> {
@@ -311,19 +391,47 @@ const hasInspectorTarget = computed(() =>
 const showInspector = computed(() => !inspectorDismissed.value && (hasInspectorTarget.value || sampleDrawerOpen.value))
 const filteredLibraryGroups = computed(() => {
   const q = nodeSearch.value.trim().toLowerCase()
-  if (!q) return libraryGroups
-  return libraryGroups
+  const groups = libraryGroups
+  if (!q) return groups
+  return groups
     .map((group) => ({
       ...group,
       types: group.types.filter((t) => nodeNames[t].toLowerCase().includes(q) || t.toLowerCase().includes(q))
     }))
     .filter((group) => group.types.length > 0)
 })
-const filteredComponents = computed(() => {
-  const list = store.data?.components ?? []
+const componentGroups = computed(() => {
+  const candidates = [...builtinWorkflows, ...(store.data?.workflows ?? [])]
+  const calls: NodeComponent[] = candidates.flatMap((flow) => {
+    const input = inputOf(flow)
+    if (flow.id === draft.value?.id || validateWorkflow(flow)) return []
+    return [
+      {
+        id: flow.id,
+        name: flow.name,
+        config: {
+          type: 'call',
+          workflowId: flow.id,
+          args: Object.fromEntries((input?.fields ?? []).map(({ key }) => [key, 'null']))
+        }
+      }
+    ]
+  })
+  const components = (store.data?.components ?? []).filter(
+    (component) => component.config.type !== 'ip' && component.config.type !== 'call'
+  )
   const q = nodeSearch.value.trim().toLowerCase()
-  if (!q) return list
-  return list.filter((c) => c.name.toLowerCase().includes(q) || nodeNames[c.config.type].toLowerCase().includes(q))
+  return [
+    { label: '组件', items: components },
+    { label: '子工作流', items: calls }
+  ]
+    .map(({ label, items }) => ({
+      label,
+      items: q
+        ? items.filter((c) => c.name.toLowerCase().includes(q) || nodeNames[c.config.type].toLowerCase().includes(q))
+        : items
+    }))
+    .filter(({ items }) => items.length)
 })
 
 watch([() => selection.value.nodes.join(','), () => selection.value.edges.join(','), previewType], () => {
@@ -364,14 +472,20 @@ function closeInspector(): void {
   <main v-if="draft" class="editor">
     <div class="editor-stage">
       <!-- 左侧固定节点面板 -->
-      <aside class="library">
+      <aside v-if="!builtin" class="library">
         <div class="library-search">
           <UInput v-model="nodeSearch" size="sm" icon="i-lucide-search" placeholder="搜索节点..." class="full-width" />
         </div>
         <div class="library-scroll">
           <div v-for="group in filteredLibraryGroups" :key="group.label" class="library-group">
             <h3>{{ group.label }}</h3>
-            <div v-for="kind in group.types" :key="kind" class="library-item" :class="{ chosen: previewType === kind }">
+            <div
+              v-for="kind in group.types"
+              :key="kind"
+              class="library-item"
+              :class="{ chosen: previewType === kind }"
+              :data-tone="nodeTones[kind]"
+            >
               <button
                 type="button"
                 class="library-preview"
@@ -379,10 +493,9 @@ function closeInspector(): void {
                 :aria-pressed="previewType === kind"
                 @click="inspect(kind)"
                 @dragstart="startDrag($event, kind)"
-                @dragend="draggedType = undefined"
+                @dragend="draggedNode = undefined"
               >
-                <span class="node-icon" :class="kind"><UIcon :name="nodeIcons[kind]" mode="svg" /></span
-                >{{ nodeNames[kind] }}
+                <span class="node-icon"><UIcon :name="nodeIcons[kind]" mode="svg" /></span>{{ nodeNames[kind] }}
               </button>
               <UButton
                 class="library-add"
@@ -396,28 +509,30 @@ function closeInspector(): void {
               />
             </div>
           </div>
-          <div v-if="filteredComponents.length" class="library-group">
-            <h3>组件</h3>
-            <div v-for="component in filteredComponents" :key="component.id" class="library-item">
-              <div class="library-component">
-                <span class="node-icon" :class="component.config.type"
-                  ><UIcon :name="nodeIcons[component.config.type]" mode="svg"
-                /></span>
+          <div v-for="group in componentGroups" :key="group.label" class="library-group">
+            <h3>{{ group.label }}</h3>
+            <div
+              v-for="component in group.items"
+              :key="component.id"
+              class="library-item"
+              :data-tone="nodeTones[component.config.type]"
+            >
+              <button
+                type="button"
+                class="library-preview library-component"
+                :disabled="!canAdd(component.config.type)"
+                :draggable="canAdd(component.config.type)"
+                :aria-label="'添加' + group.label + ' ' + component.name"
+                @click="addNode(component)"
+                @dragstart="startDrag($event, component)"
+                @dragend="draggedNode = undefined"
+              >
+                <span class="node-icon"><UIcon :name="nodeIcons[component.config.type]" mode="svg" /></span>
                 <span class="node-titles">
                   <span :title="component.name">{{ component.name }}</span>
-                  <small>{{ nodeNames[component.config.type] }}</small>
                 </span>
-              </div>
-              <UButton
-                class="library-add"
-                color="neutral"
-                variant="ghost"
-                size="xs"
-                icon="i-lucide-plus"
-                :aria-label="'添加组件 ' + component.name"
-                :disabled="!canAdd(component.config.type)"
-                @click="addNode(component)"
-              />
+                <UIcon name="i-lucide-plus" class="library-plus ml-auto shrink-0" />
+              </button>
             </div>
           </div>
         </div>
@@ -429,12 +544,14 @@ function closeInspector(): void {
         <div class="canvas-island canvas-island-left">
           <RouterLink to="/" class="back-link" aria-label="返回流程"><UIcon name="i-lucide-arrow-left" /></RouterLink>
           <div class="editor-name">
+            <strong v-if="builtin">{{ draft.name }}</strong>
             <UInput
+              v-else
               id="flow-name"
               v-model="draft.name"
               variant="none"
               size="sm"
-              :disabled="busy"
+              :disabled="locked"
               :maxlength="100"
               aria-label="流程名称"
               :aria-invalid="Boolean(nameError)"
@@ -443,12 +560,13 @@ function closeInspector(): void {
             />
             <p v-if="nameError" id="flow-name-error" class="field-error" role="alert">{{ nameError }}</p>
           </div>
+          <span v-if="builtin" class="status">内置只读</span>
           <span v-if="dirty" class="dirty-pill" title="有未保存修改">未保存</span>
           <span class="canvas-stat muted">{{ draft.nodes.length }} 节点 · {{ draft.edges.length }} 连线</span>
         </div>
 
         <!-- 右上悬浮胶囊 -->
-        <div class="canvas-island canvas-island-right">
+        <div v-if="!builtin" class="canvas-island canvas-island-right">
           <UButton
             color="neutral"
             variant="ghost"
@@ -458,6 +576,15 @@ function closeInspector(): void {
             @click="aiOpen = true"
             >AI 修改</UButton
           >
+          <UButton
+            color="neutral"
+            variant="ghost"
+            size="sm"
+            icon="i-lucide-layout-list"
+            label="美化布局"
+            :disabled="locked || !flowCanvas?.canArrange"
+            @click="flowCanvas?.arrangeNodes()"
+          />
           <UButton
             v-if="sample"
             :color="sampleDrawerOpen && !inspectorDismissed ? 'primary' : 'neutral'"
@@ -476,7 +603,7 @@ function closeInspector(): void {
             :disabled="busy || !canRun"
             :loading="pending === 'run'"
             @click="perform('run')"
-            >运行</UButton
+            >{{ hasTrigger ? '运行' : '手动运行' }}</UButton
           >
           <UButton
             :color="dirty ? 'primary' : 'neutral'"
@@ -488,6 +615,7 @@ function closeInspector(): void {
             >保存</UButton
           >
           <UButton
+            v-if="hasTrigger || draft.enabled"
             :color="draft.enabled ? 'neutral' : 'primary'"
             size="sm"
             :icon="draft.enabled ? 'i-lucide-pause' : 'i-lucide-power'"
@@ -546,7 +674,7 @@ function closeInspector(): void {
           </UPopover>
         </div>
 
-        <div v-if="selection.nodes.length > 1" class="canvas-selection-bar">
+        <div v-if="!builtin && selection.nodes.length > 1" class="canvas-selection-bar">
           <UButton
             color="error"
             variant="soft"
@@ -559,12 +687,13 @@ function closeInspector(): void {
         </div>
 
         <FlowCanvas
+          ref="flowCanvas"
           :key="draft.id"
           :selection="selection"
           :graph="draft"
-          :readonly="busy"
-          :dragged-type="draggedType"
-          :allow-save-component="!busy"
+          :readonly="locked"
+          :dragged-node="draggedNode"
+          :allow-save-component="!locked"
           @update:selection="updateSelection"
           @connect="connect"
           @move="move"
@@ -597,10 +726,21 @@ function closeInspector(): void {
           <div v-if="preview" class="inspector-content">
             <div class="section-row">
               <h2>
-                <span class="node-icon" :class="preview.type"><UIcon :name="nodeIcons[preview.type]" mode="svg" /></span
+                <span class="node-icon" :data-tone="nodeTones[preview.type]"
+                  ><UIcon :name="nodeIcons[preview.type]" mode="svg" /></span
                 >{{ nodeNames[preview.type] }}
               </h2>
               <span class="muted">预览</span>
+              <UButton
+                color="neutral"
+                variant="ghost"
+                size="xs"
+                icon="i-lucide-plus"
+                :aria-label="'添加' + nodeNames[preview.type]"
+                :disabled="!canAdd(preview.type)"
+                @click="addNode(preview.type)"
+                >添加</UButton
+              >
             </div>
             <p v-if="nodeUses[preview.type]" class="node-use">{{ nodeUses[preview.type] }}</p>
             <NodeConfig :key="preview.type" :node="preview" :graph="draft" readonly />
@@ -608,10 +748,12 @@ function closeInspector(): void {
           <div v-else-if="node" class="inspector-content">
             <div class="section-row">
               <h2>
-                <span class="node-icon" :class="node.type"><UIcon :name="nodeIcons[node.type]" mode="svg" /></span
-                >{{ nodeNames[node.type] }}
+                <span class="node-icon" :data-tone="nodeTones[node.type]"
+                  ><UIcon :name="nodeIcons[node.type]" mode="svg" /></span
+                >{{ node.type === 'call' && node.name ? node.name : nodeNames[node.type] }}
               </h2>
               <UButton
+                v-if="!builtin"
                 color="neutral"
                 variant="ghost"
                 icon="i-lucide-trash-2"
@@ -620,9 +762,11 @@ function closeInspector(): void {
                 @click="removeSelection()"
               />
             </div>
-            <div class="fields node-name-field">
+            <div v-if="!builtin || node.name" class="fields node-name-field">
               <label for="node-name">节点名称</label>
+              <span v-if="builtin" id="node-name">{{ node.name }}</span>
               <UInput
+                v-else
                 id="node-name"
                 :model-value="node.name ?? ''"
                 :maxlength="100"
@@ -631,7 +775,7 @@ function closeInspector(): void {
                 @update:model-value="changeNode({ ...node, name: String($event) || undefined })"
               />
             </div>
-            <NodeConfig :key="node.id" :node="node" :graph="draft" :readonly="busy" @change="changeNode" />
+            <NodeConfig :key="node.id" :node="node" :graph="draft" :readonly="locked" @change="changeNode" />
           </div>
           <div v-else-if="selection.nodes.length > 1" class="inspector-content">
             <h2>已选中 {{ selection.nodes.length }} 个节点</h2>
@@ -640,6 +784,7 @@ function closeInspector(): void {
             <div class="section-row">
               <h2>{{ selection.edges.length === 1 ? '连线' : '已选中 ' + selection.edges.length + ' 条连线' }}</h2>
               <UButton
+                v-if="!builtin"
                 color="neutral"
                 variant="ghost"
                 icon="i-lucide-trash-2"
@@ -685,6 +830,16 @@ function closeInspector(): void {
         </div>
       </aside>
     </div>
+    <RunEntryDialog :graph="runChoice?.flow" @select="runFrom" @close="runChoice = undefined" />
+    <UModal v-model:open="inputDialog" title="运行参数">
+      <template #body>
+        <label for="preview-inputs">JSON 参数</label>
+        <UTextarea id="preview-inputs" v-model="previewInputs" :rows="6" class="full-width" />
+      </template>
+      <template #footer>
+        <UButton :loading="pending === 'run'" @click="perform('run', true)">运行</UButton>
+      </template>
+    </UModal>
     <UModal
       :open="aiOpen"
       title="AI 修改流程"

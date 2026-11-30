@@ -1,3 +1,5 @@
+import type { FlowNode } from '../../shared/workflow'
+
 export const nodeIcons = {
   manual: 'i-lucide-mouse-pointer-2',
   interval: 'i-lucide-timer',
@@ -12,5 +14,36 @@ export const nodeIcons = {
   notification: 'i-lucide-bell',
   fileRead: 'i-lucide-file-text',
   fileWrite: 'i-lucide-file-pen-line',
-  llm: 'i-lucide-brain'
+  llm: 'i-lucide-brain',
+  input: 'i-lucide-log-in',
+  output: 'i-lucide-log-out',
+  call: 'i-lucide-workflow',
+  parallel: 'i-lucide-list-tree',
+  extract: 'i-lucide-filter',
+  vote: 'i-lucide-list-ordered',
+  valueChange: 'i-lucide-diff'
 } as const
+
+export const nodeTones = {
+  manual: 'trigger',
+  interval: 'trigger',
+  ip: 'trigger',
+  fileWatch: 'trigger',
+  system: 'trigger',
+  input: 'neutral',
+  output: 'neutral',
+  condition: 'logic',
+  parallel: 'logic',
+  delay: 'logic',
+  data: 'logic',
+  extract: 'logic',
+  vote: 'logic',
+  valueChange: 'logic',
+  httpPoll: 'action',
+  http: 'action',
+  notification: 'action',
+  fileRead: 'action',
+  fileWrite: 'action',
+  llm: 'action',
+  call: 'workflow'
+} as const satisfies Record<FlowNode['type'], 'trigger' | 'neutral' | 'logic' | 'action' | 'workflow'>

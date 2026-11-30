@@ -3,8 +3,8 @@ import { afterEach, expect, it, vi } from 'vite-plus/test'
 import { generateGraph, probe, type Fetch } from '../src/main/network'
 import { Storage } from '../src/main/storage'
 import { Workflows } from '../src/main/workflows'
-import type { Workflow } from '../src/shared/workflow'
-import { cleanupResources, createEngine, listen, storageFile } from './helpers'
+import { changeKey, type Workflow } from '../src/shared/workflow'
+import { cleanupResources, createEngine, listen, storageFile, waitForRun } from './helpers'
 
 afterEach(cleanupResources)
 
@@ -55,7 +55,7 @@ function workflow(base: string): Workflow {
   }
 }
 
-it('加载旧数据时升级站点和上游变量，停用无可用站点的流程', async () => {
+it('加载旧数据时升级站点和上游变量，保留流程图并停用旧 IP 触发流程', async () => {
   const file = await storageFile()
   const store = new Storage(file)
   const cip = { id: 'cip', mode: 'text', path: '' }
@@ -127,7 +127,8 @@ it('加载旧数据时升级站点和上游变量，停用无可用站点的流�
   const expectedSites = [site, { id: 'kentxxq', mode: 'json', path: '$.ip' }]
   expect(store.state.workflows[0].nodes[0]).toMatchObject({ sites: expectedSites })
   expect(store.state.workflows[0].nodes[2]).toMatchObject({ body })
-  expect(store.state.workflows[0].enabled).toBe(true)
+  expect(store.state.workflows[0]).toMatchObject({ enabled: false, edges: oldFlow.edges })
+  expect(store.state.workflows[0].nodes.map((node) => node.id)).toEqual(oldFlow.nodes.map((node) => node.id))
   expect(store.state.workflows[1]).toMatchObject({ enabled: false })
   expect(store.state.workflows[1].nodes[0]).toMatchObject({ sites: [] })
   expect(store.state.components[0].config).toMatchObject({ sites: expectedSites })
@@ -147,41 +148,52 @@ it('手动运行保存可跨重启读取的 IP 基线，并保留最后一次采
   let currentIp = '203.0.113.10'
   const fetcher: Fetch = async () => new Response(currentIp)
   const engine = createEngine({ store, fetcher })
+  const key = changeKey('demo', 'ip')
   const { id, enabled, ...graph } = {
     id: 'demo',
     enabled: false,
     name: '手动运行 IP 流程',
     nodes: [
-      { id: 'ip', type: 'ip', x: 0, y: 0, seconds: 60, sites: [site] },
+      { id: 'start', type: 'manual', x: -230, y: 0 },
+      { id: 'ip', type: 'ip', x: 0, y: 0, sites: [site] },
       { id: 'data', type: 'data', x: 230, y: 0, value: '{}' }
     ],
-    edges: [{ id: 'next', from: 'ip', to: 'data', port: 'next' }]
+    edges: [
+      { id: 'observe', from: 'start', to: 'ip', port: 'next' },
+      { id: 'next', from: 'ip', to: 'data', port: 'next' }
+    ]
   } satisfies Workflow
   await engine.save({ ...graph, id, enabled })
-  await engine.run(id, graph)
-  expect(store.state.runs[0].steps[0].output).toMatchObject({
+  await engine.run(id, undefined, 'saved')
+  expect(store.state.runs[0].steps[1].output).toMatchObject({
     previousIp: null,
-    winnerIp: '203.0.113.10'
+    winnerIp: '203.0.113.10',
+    changed: false
   })
-  expect(store.state.samples[id]).toMatchObject({ previousIp: null, winnerIp: '203.0.113.10' })
+  expect(store.state.samples[key]).toMatchObject({ previousIp: null, winnerIp: '203.0.113.10' })
 
   const reopened = new Storage(file)
   await reopened.open()
   const restarted = createEngine({ store: reopened, fetcher })
   currentIp = '203.0.113.11'
-  await restarted.run(id, graph)
-  expect(reopened.state.runs[0].steps[0].output).toMatchObject({
+  await restarted.run(id, undefined, 'saved')
+  expect(reopened.state.runs[0].steps[1].output).toMatchObject({
     previousIp: '203.0.113.10',
-    winnerIp: '203.0.113.11'
+    winnerIp: '203.0.113.11',
+    changed: true
   })
 
   currentIp = ''
-  await restarted.run(id, graph)
-  expect(reopened.state.runs[0].steps[0].output).toMatchObject({
+  await restarted.run(id, undefined, 'saved')
+  expect(reopened.state.runs[0]).toMatchObject({
+    status: 'failed',
+    steps: [{ nodeId: 'start' }, { nodeId: 'ip', error: '未能确定公网 IPv4' }]
+  })
+  expect(reopened.state.samples[key]).toMatchObject({
     previousIp: '203.0.113.11',
     winnerIp: null
   })
-  expect(reopened.state.baselines[id]).toBe('203.0.113.11')
+  expect(reopened.state.baselines[key]).toBe('203.0.113.11')
 
   const changedGraph = {
     ...graph,
@@ -190,21 +202,19 @@ it('手动运行保存可跨重启读取的 IP 基线，并保留最后一次采
     )
   }
   currentIp = '203.0.113.12'
-  await restarted.run(id, changedGraph)
-  expect(reopened.state.runs[0].steps[0].output).toMatchObject({
+  await restarted.run(id, changedGraph, 'preview')
+  expect(reopened.state.runs[0].steps[1].output).toMatchObject({
     previousIp: null,
     winnerIp: '203.0.113.12'
   })
-  expect(reopened.state.baselines[id]).toBe('203.0.113.11')
+  expect(reopened.state.baselines[key]).toBe('203.0.113.11')
 })
 
-it('跨重启保留基线，首次不执行，同一变化只请求一次并记录命中的分支', async () => {
+it('跨重启保留基线，每次检测都有记录，同一变化只请求一次', async () => {
   let current = '203.0.113.10'
-  let probes = 0
   const captures: { path?: string; body: unknown }[] = []
   const base = await listen(async (request, response) => {
     if (request.url === '/ip') {
-      probes++
       response.end(current)
       return
     }
@@ -221,10 +231,17 @@ it('跨重启保留基线，首次不执行，同一变化只请求一次并记�
   const first = new Storage(file)
   await first.open()
   const engine = createEngine({ store: first, fetcher })
-  await engine.save(workflow(base))
+  const flow = workflow(base)
+  flow.nodes = flow.nodes
+    .filter((node) => node.id !== 'other')
+    .map((node) => (node.type === 'condition' ? { ...node, field: 'ip.changed', value: 'true' } : node))
+  flow.nodes.unshift({ id: 'interval', type: 'interval', x: -230, y: 0, seconds: 1 })
+  flow.edges = flow.edges.filter((edge) => edge.id !== 'false')
+  flow.edges.unshift({ id: 'observe', from: 'interval', to: 'ip', port: 'next' })
+  await engine.save(flow)
   await engine.enable('flow', true)
-  await vi.waitFor(() => expect(first.state.baselines.flow).toBe(current))
-  expect(first.state.runs).toHaveLength(0)
+  expect(await waitForRun(first)).toMatchObject({ status: 'success', edges: ['observe', 'start'] })
+  expect(first.state.baselines[changeKey('flow', 'ip')]).toBe(current)
   expect(captures).toHaveLength(0)
   engine.shutdown()
   await engine.drain()
@@ -234,18 +251,20 @@ it('跨重启保留基线，首次不执行，同一变化只请求一次并记�
   await reopened.open()
   const restarted = createEngine({ store: reopened, fetcher })
   restarted.start()
-  await vi.waitFor(() => expect(reopened.state.runs[0]?.status).toBe('success'))
-  expect(reopened.state.runs[0]).toMatchObject({
-    edges: ['start', 'true'],
+  await vi.waitFor(() => expect(reopened.state.runs).toHaveLength(2), { timeout: 2500 })
+  expect(await waitForRun(reopened)).toMatchObject({
+    status: 'success',
+    edges: ['observe', 'start', 'true'],
     steps: [
-      { nodeId: 'ip', output: { previousIp: '203.0.113.10', winnerIp: '203.0.113.11' } },
+      { nodeId: 'interval' },
+      { nodeId: 'ip', output: { previousIp: '203.0.113.10', winnerIp: '203.0.113.11', changed: true } },
       { nodeId: 'if', output: { matched: true } },
       { nodeId: 'send', output: { status: 204 } }
     ]
   })
-  await vi.waitFor(() => expect(probes).toBeGreaterThanOrEqual(3), { timeout: 2500 })
+  await vi.waitFor(() => expect(reopened.state.runs).toHaveLength(3), { timeout: 2500 })
+  expect(await waitForRun(reopened)).toMatchObject({ status: 'success', edges: ['observe', 'start'] })
   expect(captures).toEqual([{ path: '/call', body: { ip: current, count: 1 } }])
-  expect(reopened.state.runs).toHaveLength(1)
   expect(JSON.parse(await readFile(file, 'utf8')).version).toBe(2)
 })
 
@@ -283,6 +302,8 @@ it('站点超时独立失败，HTTP 非 2xx 的节点记录错误', async () => 
 
 it('OpenAI 兼容请求只提交模型、提示和节点约定，拒绝模型返回的非法图', async () => {
   const { name, nodes, edges } = workflow('https://fake_url')
+  nodes.unshift({ id: 'manual', type: 'manual', x: -230, y: 0 })
+  edges.unshift({ id: 'observe', from: 'manual', to: 'ip', port: 'next' })
   const valid = { name, nodes, edges }
   const captures: { path?: string; body: Record<string, unknown> }[] = []
   let value: unknown = valid

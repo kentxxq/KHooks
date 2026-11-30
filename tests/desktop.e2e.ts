@@ -1,31 +1,14 @@
 import { createServer as createHttpServer, type Server } from 'node:http'
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
-import {
-  _electron as electron,
-  expect,
-  test,
-  type ElectronApplication,
-  type Locator,
-  type Page
-} from '@playwright/test'
+import { _electron as electron, expect, test, type ElectronApplication } from '@playwright/test'
 import type { ViteDevServer } from 'vite'
+import { publicIpWorkflowId } from '../src/shared/builtin-workflows'
+import type { Workflow } from '../src/shared/workflow'
 
 let application: ElectronApplication | undefined
 let vite: ViteDevServer | undefined
 let receiver: Server | undefined
-
-async function wire(page: Page, from: Locator, to: Locator): Promise<void> {
-  await to.hover()
-  await from.hover()
-  const source = await from.boundingBox()
-  const target = await to.boundingBox()
-  if (!source || !target) throw new Error('找不到画布连线端口')
-  await page.mouse.move(source.x + source.width / 2, source.y + source.height / 2)
-  await page.mouse.down()
-  await page.mouse.move(target.x + target.width / 2, target.y + target.height / 2, { steps: 16 })
-  await page.mouse.up()
-}
 
 // Playwright 要求 fixture 参数使用对象解构语法。
 // oxlint-disable-next-line no-empty-pattern
@@ -49,7 +32,7 @@ test.afterEach(async ({}, info) => {
   }
 })
 
-test('在开发版画布编排公网 IP 变化流程并从运行记录查看执行路径', async () => {
+test('在开发版配置并行遍历目标并查看公网 IP 变化的运行记录', async () => {
   await mkdir('debug', { recursive: true })
   const profile = await mkdtemp(resolve('debug/tmpfile-AI-electron-profile-'))
   await writeFile(
@@ -129,54 +112,80 @@ test('在开发版画布编排公网 IP 变化流程并从运行记录查看执�
   }, fixture.ip)
 
   await page.getByRole('button', { name: '新建流程' }).first().click()
-  await page.getByLabel('流程名称').fill('公网地址事件')
-  await page.getByRole('button', { name: '公网 IP 变化', exact: true }).click()
-  await page.getByRole('spinbutton', { name: '轮询间隔（秒）' }).fill('1')
-  await page.getByRole('checkbox', { name: 'ipify' }).check()
-  await page.getByRole('checkbox', { name: 'AWS Check IP' }).check()
-  await page.getByRole('button', { name: '测试 AWS Check IP' }).click()
-  await expect(page.locator('output')).toHaveText(fixture.ip)
-  await page.locator('#mode-ipify').selectOption('json')
-  await page.getByLabel('JSONPath').fill('$.missing')
-  await page.getByRole('button', { name: '测试 ipify' }).click()
-  await expect(page.locator('output').first()).toHaveText('JSONPath 必须匹配一个值')
-  await page.getByLabel('JSONPath').fill('$.ip')
-  await page.getByRole('button', { name: '测试 ipify' }).click()
-  await expect(page.locator('output').first()).toHaveText(fixture.ip)
-
-  await page.getByRole('button', { name: '条件分支', exact: true }).click()
-  await page.getByRole('button', { name: 'HTTP 请求', exact: true }).click()
-  const trigger = page.getByTestId('node-ip')
-  const condition = page.getByTestId('node-condition')
-  const http = page.getByTestId('node-http')
-  await wire(page, trigger.locator('[data-handleid="next"]'), condition.locator('[data-handleid="in"]'))
-  await expect(page.getByText('3 个节点 · 1 条连线')).toBeVisible()
-  const triggerId = await trigger.locator('xpath=ancestor::*[@data-id][1]').getAttribute('data-id')
-  expect(triggerId).toBeTruthy()
-  await page.getByLabel('上游字段').fill(triggerId + '.distinctIpCount')
-  await page.getByLabel('比较值').fill('1')
-  await wire(page, condition.locator('[data-handleid="yes"]'), http.locator('[data-handleid="in"]'))
-  await expect(page.getByText('3 个节点 · 2 条连线')).toBeVisible()
-  await page.getByLabel('请求方法').selectOption('POST')
-  await page.getByLabel('请求地址').fill('http://127.0.0.1:' + address.port + '/changed')
-  await page.getByLabel('JSON 请求体').fill(
-    JSON.stringify({
-      ip: '@{' + triggerId + '.winnerIp}',
-      count: '@{' + triggerId + '.distinctIpCount}'
+  await page.getByLabel('流程名称').fill('遍历设置')
+  await page.evaluate(() => window.khooks.saveComponent({ name: '测试延时', config: { type: 'delay', seconds: 2 } }))
+  await page.getByRole('button', { name: '并行遍历', exact: true }).click()
+  const inspector = page.locator('aside.inspector')
+  const target = inspector.getByLabel('遍历目标', { exact: true })
+  await expect(target).toBeDisabled()
+  await inspector.getByRole('button', { name: '添加并行遍历' }).click()
+  await expect(target).toBeEnabled()
+  await target.selectOption('node:http')
+  await expect(inspector.getByLabel('请求地址')).toBeVisible()
+  await target.selectOption({ label: '组件 · 测试延时' })
+  await expect(inspector.locator('legend')).toHaveText('延时等待')
+  await target.selectOption(`workflow:${publicIpWorkflowId}`)
+  await expect(inspector.getByRole('link', { name: '查看工作流' })).toBeVisible()
+  const save = page.getByRole('button', { name: '保存', exact: true })
+  await save.click()
+  await expect
+    .poll(() =>
+      page.evaluate(
+        async () => (await window.khooks.snapshot()).workflows.find(({ name }) => name === '遍历设置')?.nodes[0]
+      )
+    )
+    .toMatchObject({
+      type: 'parallel',
+      target: { kind: 'workflow', workflowId: publicIpWorkflowId, args: {} }
     })
-  )
+  await expect(save).toBeDisabled()
 
-  const nodePosition = await http.boundingBox()
-  if (!nodePosition) throw new Error('找不到可拖动的 HTTP 节点')
-  await page.mouse.move(nodePosition.x + 65, nodePosition.y + 24)
-  await page.mouse.down()
-  await page.mouse.move(nodePosition.x + 75, nodePosition.y + 79, { steps: 10 })
-  await page.mouse.up()
-
+  const monitor: Workflow = {
+    id: 'ip-monitor',
+    name: '公网地址事件',
+    enabled: false,
+    nodes: [
+      { id: 'timer', type: 'interval', x: 0, y: 0, seconds: 1 },
+      { id: 'query', type: 'call', x: 260, y: 0, name: '查询公网 IP', workflowId: publicIpWorkflowId, args: {} },
+      { id: 'change', type: 'valueChange', x: 520, y: 0, value: '@{query.winnerIp}' },
+      { id: 'condition', type: 'condition', x: 780, y: 0, field: 'change.changed', operator: 'eq', value: 'true' },
+      {
+        id: 'send',
+        type: 'http',
+        x: 1040,
+        y: 0,
+        method: 'POST',
+        url: `http://127.0.0.1:${address.port}/changed`,
+        headers: [],
+        body: '{"ip":"@{query.winnerIp}","count":"@{query.winnerVotes}"}'
+      }
+    ],
+    edges: [
+      { id: 'query', from: 'timer', to: 'query', port: 'next' },
+      { id: 'observe', from: 'query', to: 'change', port: 'next' },
+      { id: 'compare', from: 'change', to: 'condition', port: 'next' },
+      { id: 'changed', from: 'condition', to: 'send', port: 'yes' }
+    ]
+  }
+  await page.evaluate((workflow) => window.khooks.save(workflow), monitor)
+  await page.getByRole('link', { name: '流程', exact: true }).click()
+  await page.getByRole('link', { name: /公网地址事件/ }).click()
   await page.getByRole('button', { name: '启用', exact: true }).click()
-  await expect(page.getByTestId('latest-ip')).toContainText(fixture.ip)
-  const stored = await page.evaluate(async () => (await window.khooks.snapshot()).workflows[0])
-  expect(stored.nodes.find((node) => node.type === 'http')?.y).toBeGreaterThan(25)
+  await expect
+    .poll(() =>
+      page.evaluate(
+        async (id) =>
+          (await window.khooks.snapshot()).runs.some(
+            (run) =>
+              run.workflowId === id &&
+              run.status === 'success' &&
+              run.edges.includes('compare') &&
+              !run.edges.includes('changed')
+          ),
+        monitor.id
+      )
+    )
+    .toBe(true)
   expect(captures).toHaveLength(0)
   await page.screenshot({ path: 'debug/tmpfile-AI-editor.png' })
 
@@ -184,25 +193,37 @@ test('在开发版画布编排公网 IP 变化流程并从运行记录查看执�
     const state = globalThis as typeof globalThis & { fixtureIp: string }
     state.fixtureIp = value
   }, '203.0.113.11')
-  await expect.poll(() => captures).toEqual([{ path: '/changed', body: { ip: '203.0.113.11', count: 1 } }])
-  await page.locator('main').getByRole('link', { name: '运行记录' }).click()
-  await page
-    .locator('main')
-    .getByRole('link', { name: /公网地址事件/ })
-    .click()
-  await expect(page.getByText('成功', { exact: true })).toBeVisible()
-  await expect(page.locator('.flow-card.executed')).toHaveCount(3)
-  await expect(page.locator('.execution-edge')).toHaveCount(2)
+  await expect.poll(() => captures).toEqual([{ path: '/changed', body: { ip: '203.0.113.11', count: 2 } }])
+  let changedRun: string | undefined
+  await expect
+    .poll(async () => {
+      changedRun = await page.evaluate(
+        async (id) =>
+          (await window.khooks.snapshot()).runs.find(
+            (run) => run.workflowId === id && run.status === 'success' && run.edges.includes('changed')
+          )?.id,
+        monitor.id
+      )
+      return changedRun
+    })
+    .toBeTruthy()
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('link', { name: '运行记录' }).click()
+  await page.locator(`a[href$="/${changedRun}"]`).click()
+  await expect(page.locator('.canvas-island .status')).toHaveText('成功')
+  await expect(page.locator('.flow-card.executed')).toHaveCount(5)
+  await expect(page.locator('.execution-edge')).toHaveCount(4)
   await expect(page.locator('.vue-flow')).toHaveCSS('color-scheme', 'light')
-  await page.getByRole('button', { name: '公网 IP 变化', exact: true }).click()
-  await expect(page.locator('pre')).toContainText('"winnerIp": "203.0.113.11"')
+  await page.getByRole('button', { name: /查询公网 IP/ }).click()
+  const callSummary = page.locator('summary').filter({ hasText: '查询公网 IP' })
+  await callSummary.click()
+  await expect(callSummary.locator('..').locator('pre')).toContainText('"winnerIp": "203.0.113.11"')
   await page.screenshot({ path: 'debug/tmpfile-AI-run.png' })
   await page.getByRole('link', { name: '设置', exact: true }).click()
   await page.getByLabel('OpenAI 兼容服务地址').fill('http://127.0.0.1:' + address.port + '/v1')
   await page.getByLabel('模型', { exact: true }).fill('fake_info')
   await page.getByLabel('API 密钥').fill('fake_key')
   await page.getByRole('button', { name: '保存设置' }).click()
-  await expect(page.getByRole('status')).toHaveText('已保存')
+  await expect(page.getByText('已保存', { exact: true })).toBeVisible()
   expect(await readFile(join(profile, 'khooks.json'), 'utf8')).not.toContain('fake_key')
 
   await page.getByRole('link', { name: '流程', exact: true }).click()
@@ -210,11 +231,11 @@ test('在开发版画布编排公网 IP 变化流程并从运行记录查看执�
   await page.getByLabel('流程需求').fill('创建手动发送 HTTP 请求的流程')
   await page.getByRole('button', { name: '生成草稿' }).click()
   await expect(page.getByLabel('流程名称')).toHaveValue('AI 手动流程')
-  await expect(page.getByText('已停用', { exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: '启用', exact: true })).toBeEnabled()
   expect(aiCalls).toMatchObject([{ authorization: 'Bearer fake_key', body: { model: 'fake_info' } }])
   expect(captures).toHaveLength(1)
   await page.getByRole('link', { name: '设置', exact: true }).click()
-  await page.getByLabel('主题', { exact: true }).selectOption('dark')
+  await page.getByRole('radio', { name: '深色' }).click()
   await expect(page.locator('html')).toHaveClass('dark')
   expect(await application.evaluate(({ nativeTheme }) => nativeTheme.themeSource)).toBe('dark')
   await page.getByRole('link', { name: '流程', exact: true }).click()
@@ -228,24 +249,27 @@ test('在开发版画布编排公网 IP 变化流程并从运行记录查看执�
     const state = globalThis as typeof globalThis & { fixtureIp: string }
     state.fixtureIp = value
   }, '203.0.113.12')
-  await page.locator('main').getByRole('link', { name: '运行记录' }).click()
-  await page.getByRole('link', { name: /公网地址事件.*失败/ }).click()
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('link', { name: '运行记录' }).click()
+  await page
+    .getByRole('link', { name: /公网地址事件.*失败/ })
+    .first()
+    .click()
   await expect(page.locator('.vue-flow')).toHaveCSS('color-scheme', 'dark')
-  await expect(page.locator('.execution-edge')).toHaveCount(2)
+  await expect(page.locator('.execution-edge')).toHaveCount(4)
   await expect(page.locator('.flow-card.failed')).toHaveCount(1)
-  await page.getByRole('button', { name: 'HTTP 请求', exact: true }).click()
-  await expect(page.getByRole('alert')).toHaveText('HTTP 503')
+  await page.getByRole('button', { name: /HTTP 请求/ }).click()
+  await expect(page.locator('.error-box')).toContainText('HTTP 503')
   await page.screenshot({ path: 'debug/tmpfile-AI-run-dark.png' })
   expect(rendererErrors).toEqual([])
 
-  await page.evaluate((id) => window.khooks.enable(id, false), stored.id)
+  await page.evaluate((id) => window.khooks.enable(id, false), monitor.id)
   await application.close()
   application = await electron.launch(launchOptions)
   const reopened = await application.firstWindow()
   await reopened.getByRole('link', { name: '设置', exact: true }).click()
-  await expect(reopened.getByLabel('主题', { exact: true })).toHaveValue('dark')
+  await expect(reopened.getByRole('radio', { name: '深色' })).toBeChecked()
   await expect(reopened.locator('html')).toHaveClass('dark')
   expect(await application.evaluate(({ nativeTheme }) => nativeTheme.themeSource)).toBe('dark')
-  await reopened.getByLabel('主题', { exact: true }).selectOption('light')
+  await reopened.getByRole('radio', { name: '浅色' }).click()
   await expect(reopened.locator('body')).toHaveCSS('background-color', 'rgb(255, 255, 255)')
 })

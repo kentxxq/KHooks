@@ -1,6 +1,7 @@
 import { isIPv4 } from 'node:net'
 import { isDeepStrictEqual } from 'node:util'
 import { JSONPath } from 'jsonpath-plus'
+import { publicIpWorkflowId } from '../shared/builtin-workflows'
 import { parseHttpUrl, sites, type FlowNode, type Graph, type SiteConfig } from '../shared/workflow'
 import type { IpSample, SiteResult } from '../shared/ipc'
 
@@ -18,9 +19,9 @@ export async function fetchData(
   url: URL,
   init: RequestInit,
   signal: AbortSignal,
-  options?: { detectJson?: boolean; onStatus?: (status: number) => void }
+  options?: { detectJson?: boolean; timeoutMs?: number; onStatus?: (status: number) => void }
 ) {
-  const timeout = AbortSignal.timeout(15000)
+  const timeout = AbortSignal.timeout(options?.timeoutMs ?? 15000)
   let response: Response
   try {
     response = await fetcher(url, { ...init, signal: AbortSignal.any([timeout, signal]), redirect: 'manual' })
@@ -67,7 +68,7 @@ export async function pollHttp(node: PollNode, fetcher: Fetch, signal: AbortSign
     {
       method: 'GET',
       cache: 'no-store',
-      headers: new Headers(node.headers.map(({ name, value }) => [name, value]))
+      headers: new Headers(node.headers.map(({ name, value }): [string, string] => [name, value]))
     },
     signal,
     { detectJson: true }
@@ -170,14 +171,15 @@ export function tally(results: SiteResult[], previousIp: string | null, checkedA
   }
 }
 
-const aiInstruction = `把用户请求转成一个 JSON 对象，格式为 {name,nodes,edges}。只返回 JSON。节点通用字段 {id,type,x,y}，id 用英文数字或连字符，x、y 为画布坐标且节点间隔至少 240 像素。节点类型：
+const aiInstruction = `把用户请求转成一个 JSON 对象，格式为 {name,nodes,edges}。只返回 JSON。节点通用字段 {id,type,x,y}，id 用英文数字或连字符，x、y 为画布坐标且节点间隔至少 240 像素。触发器只有 manual、interval、fileWatch、system。节点类型：
 manual 无其他参数，输出 triggeredAt。
 interval 需要 seconds（1 到 86400）；可选 clock {time:"HH:mm",days?}，不填 days 表示每天，days 由 0（周日）到 6（周六）的数字组成。输出 triggeredAt。
-ip 需要 seconds 和 sites 数组。每个站点 {id,mode,path}，id 从 ${Object.keys(sites).join('/')} 选择。pconline 和 kentxxq 使用 json 和 $.ip，ipify 可用 text 或 json（$.ip），其他站点使用 text（path 为 ""）。输出 results（数组元素含 id 和 ip 或 error）、distinctIpCount、votes、winnerIp、winnerVotes、previousIp、checkedAt。
+call 调用子工作流，需要 workflowId 和 args（字段名到 JSON 字符串或 @{节点ID.字段} 的映射）。被调用流程存在多个入口时，在 call 节点上填写 entryNodeId。通过 parallel 调用时，将 entryNodeId 写在 target {kind:"workflow",workflowId,args,entryNodeId} 中。公网 IP 查询统一使用内置「查询公网 IP」，例如 {"id":"check","type":"call","x":240,"y":0,"name":"查询公网 IP","workflowId":"${publicIpWorkflowId}","args":{}}。它输出 winnerIp、winnerVotes、votes、results。通知正文可引用 @{check.winnerIp}。
+valueChange 比较上游 JSON 值，需要 value（JSON 字符串或 @{节点ID.字段}），输出 value、previous、changed。首次成功检测的 changed 为 false。
 fileWatch 需要 path（绝对路径，如 C:/fake_info）、target（file/directory）、events（added/changed/removed 数组），输出 event、path、isDirectory、triggeredAt。
-httpPoll 需要 url、headers（{name,value} 数组）、seconds、jsonPath（可为空），输出 previous、value、status、triggeredAt。
+httpPoll 是处理节点，需要 url、headers（{name,value} 数组）、jsonPath（可为空），输出 previous、value、status、triggeredAt、changed。
 system 需要 events（playing/stopped/offline/online/screenOff/screenOn 数组），输出 event、state、appId（媒体事件）、triggeredAt。
-condition 需要 field（节点ID.字段，例如 trigger.distinctIpCount）、operator（eq/ne/gt/gte/lt/lte/exists/contains/startsWith/endsWith）、value（比较值写成字符串）。组合条件另加 group {match:"all" 或 "any",rules:[{field,operator,value}]}。输出 matched。
+condition 需要 field（节点ID.字段，例如 change.changed）、operator（eq/ne/gt/gte/lt/lte/exists/contains/startsWith/endsWith）、value（比较值写成字符串）。组合条件另加 group {match:"all" 或 "any",rules:[{field,operator,value}]}。输出 matched。只有 IP 变化时才执行动作的编排为 interval → call → valueChange（value 为 @{check.winnerIp}）→ condition（field 引用 valueChange 的 changed，operator 为 eq，value 为 "true"）→ 从 yes 出口连接动作。每次查询都执行动作时，用 call 的成功出口直接连接动作。HTTP 数据变化可用 interval → httpPoll → condition。
 http 需要 method（GET/POST/PUT/PATCH/DELETE/HEAD）、url、headers（{name,value} 数组）、body（JSON 字符串或空字符串），输出 status、body、headers。URL、请求头值和 JSON 字符串值可引用 @{节点ID.字段}。未知目标地址用 https://fake_url，敏感值用 REPLACE_ME。
 delay 需要 seconds（1 到 86400），等待后输出 seconds。
 data 需要 value（有效的 JSON 字符串，字符串值可引用 @{节点ID.字段}）；可选 mapping（{key,value,convert} 数组，value 为字符串模板，convert 为 keep/text/number/boolean），输出 value。
@@ -185,7 +187,7 @@ notification 需要 title 和 body（字符串，可引用 @{节点ID.字段}，
 fileRead、fileWrite 需要 path（绝对路径或 @{节点ID.字段}）、format（text/json）；fileWrite 另需 content（文本模板或含模板的 JSON 字符串）。fileRead 输出 path、content，fileWrite 输出 path、bytes。
 llm 需要 system（可为空）、prompt、format（text/json）；提示支持字段引用，输出 value。
 处理节点可选 retry {count,seconds}（额外重试 1 到 3 次，固定间隔秒数）。
-连线 {id,from,to,port}，普通出口用 next，条件出口用 yes 或 no，处理节点失败出口用 error，下游可引用 节点ID.error.message、节点ID.error.attempts，HTTP 状态失败还会输出 节点ID.error.status。每个出口可以连接多个下游节点。每条流程恰好一个触发器，其余节点各有一个入口且从触发器可达。禁止环路，仅引用上游节点。没有其他属性。`
+连线 {id,from,to,port}，普通出口用 next，条件出口用 yes 或 no，处理节点失败出口用 error，下游可引用 节点ID.error.message、节点ID.error.attempts，HTTP 状态失败还会输出 节点ID.error.status。每个出口可以连接多个下游节点。每个触发器都是独立起点，触发时只执行该起点的路径。输入节点与触发器互斥。没有显式入口时，使用唯一的无入边动作作为起点。不同起点的路径可以汇合，同一起点到任意节点最多有一条路径。各显式入口需连接后续节点，且所有处理节点须可从入口到达。禁止环路，下游只能引用所有到达路径均具备的上游字段。没有其他属性。`
 
 export type AiOptions = { url: string; model: string; key: string }
 
@@ -266,7 +268,7 @@ export async function generateGraph(
 ): Promise<unknown> {
   const instruction = draft
     ? aiInstruction +
-      '\n用户消息中的 draft 是待修改的流程数据，按 request 修改并返回完整流程图。保留与修改无关的字段、节点标识、名称、坐标和连线。新增节点使用新的标识。'
+      '\n用户消息中的 draft 是待修改的流程数据，按 request 修改并返回完整流程图。保留与修改无关的字段、节点标识、名称、坐标和连线。新增节点使用新的标识。草稿中的旧版公网 IP 节点只允许保留已有节点。'
     : aiInstruction
   const content = draft ? JSON.stringify({ request: prompt, draft }) : prompt
   const response = await requestCompletion(

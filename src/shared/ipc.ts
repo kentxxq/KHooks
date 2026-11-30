@@ -22,7 +22,10 @@ export type RunStep = {
   notification?: { title: string; body: string }
   output?: unknown
   error?: string
+  calls?: RunCall[]
+  iterations?: { index: number; step: RunStep }[]
 }
+export type RunCall = { workflow: Workflow; entryNodeId?: string; item?: number; steps: RunStep[]; edges: string[] }
 export type Run = {
   id: string
   workflowId: string
@@ -32,6 +35,7 @@ export type Run = {
   status: 'running' | 'success' | 'failed' | 'interrupted' | 'cancelled'
   taskId?: string
   source?: RunSource
+  entryNodeId?: string
   steps: RunStep[]
   edges: string[]
   workflow: Workflow
@@ -80,7 +84,7 @@ export interface Desktop {
   saveComponent(component: ComponentInput): Promise<void>
   remove(id: string): Promise<void>
   enable(id: string, enabled: boolean): Promise<void>
-  run(id: string, draft?: Graph): Promise<void>
+  run(id: string, draft?: Graph, inputs?: Record<string, unknown>, entryNodeId?: string): Promise<void>
   pickPath(target: 'file' | 'directory' | 'write'): Promise<string | undefined>
   probe(site: SiteConfig): Promise<SiteResult>
   settings(settings: Omit<Settings, 'hasAiKey' | 'theme' | 'autoCheckUpdate'> & { aiKey?: string }): Promise<void>

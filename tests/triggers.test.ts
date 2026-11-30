@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vite-plus/test'
 import { watchFiles } from '../src/main/file-watch'
 import { Storage } from '../src/main/storage'
 import { WindowsEvents, eventSchema } from '../src/main/windows-events'
-import type { FlowEdge, FlowNode } from '../src/shared/workflow'
+import { changeKey, type FlowEdge, type FlowNode } from '../src/shared/workflow'
 import {
   cleanupResources,
   createEngine,
@@ -140,7 +140,7 @@ describe('interval 触发器', () => {
     vi.setSystemTime(beforeTarget)
     const reopened = new Storage(file)
     await reopened.open()
-    expect(reopened.state.clockDates.flow).toEqual(['2026-11-20T09:30'])
+    expect(reopened.state.clockDates[changeKey('flow', 'clock')]).toEqual(['2026-11-20T09:30'])
     const restarted = createEngine({ store: reopened })
     restarted.start()
     await vi.advanceTimersByTimeAsync(1000)
@@ -167,12 +167,12 @@ describe('interval 触发器', () => {
     vi.setSystemTime(new Date(2026, 10, 20, 9, 30, 0, 200))
     await new Promise((done) => setTimeout(done, 1300))
     expect(store.state.runs).toHaveLength(0)
-    expect(store.state.clockDates.flow).toBeUndefined()
+    expect(store.state.clockDates[changeKey('flow', 'clock')]).toBeUndefined()
   })
 })
 
-describe('ip 触发器', () => {
-  it('多站点平票不产生运行，唯一最高票才更新基线', async () => {
+describe('公网 IP 变化步骤', () => {
+  it('多站点平票时记录失败，唯一最高票才更新基线', async () => {
     const { store } = await createStore()
     let ipify = '203.0.113.10'
     let aws = '203.0.113.11'
@@ -183,38 +183,46 @@ describe('ip 触发器', () => {
       type: 'ip',
       x: 0,
       y: 0,
-      seconds: 60,
       sites: [site, { id: 'aws', mode: 'text', path: '' }]
     })
+    graph.nodes.unshift({ id: 'manual', type: 'manual', x: -230, y: 0 })
+    graph.edges.unshift({ id: 'observe', from: 'manual', to: 'ip', port: 'next' })
+    const key = changeKey('flow', 'ip')
     await engine.save(workflow('flow', graph.nodes, graph.edges))
 
     await engine.run('flow', undefined, 'saved')
-    expect(store.state.runs[0].steps[0].output).toMatchObject({
+    expect(store.state.runs[0]).toMatchObject({
+      status: 'failed',
+      steps: [{ nodeId: 'manual' }, { nodeId: 'ip', error: '未能确定公网 IPv4' }]
+    })
+    expect(store.state.samples[key]).toMatchObject({
       winnerIp: null,
       distinctIpCount: 2
     })
-    expect(store.state.baselines).not.toHaveProperty('flow')
+    expect(store.state.baselines[key]).toBeUndefined()
 
     aws = ipify
     await engine.run('flow', undefined, 'saved')
-    expect(store.state.runs[0].steps[0].output).toMatchObject({
+    expect(store.state.runs[0].steps[1].output).toMatchObject({
       previousIp: null,
-      winnerIp: ipify
+      winnerIp: ipify,
+      changed: false
     })
-    expect(store.state.baselines.flow).toBe(ipify)
+    expect(store.state.baselines[key]).toBe(ipify)
 
     ipify = '203.0.113.12'
     aws = ipify
     await engine.run('flow', undefined, 'saved')
-    expect(store.state.runs[0].steps[0].output).toMatchObject({
+    expect(store.state.runs[0].steps[1].output).toMatchObject({
       previousIp: '203.0.113.10',
-      winnerIp: ipify
+      winnerIp: ipify,
+      changed: true
     })
   })
 })
 
-describe('httpPoll 触发器', () => {
-  it('首次只建基线，值变化才自动运行', async () => {
+describe('HTTP 数据变化步骤', () => {
+  it('首次、变化和无变化均留下定时运行记录', async () => {
     let payload: unknown = { value: 1 }
     const base = await listen((_, response) => {
       response.setHeader('content-type', 'application/json')
@@ -228,7 +236,6 @@ describe('httpPoll 触发器', () => {
         type: 'httpPoll',
         x: 0,
         y: 0,
-        seconds: 1,
         url: base + '/value',
         headers: [],
         jsonPath: '$.value'
@@ -241,21 +248,31 @@ describe('httpPoll 触发器', () => {
         value: '{"v":"@{poll.value}","old":"@{poll.previous}"}'
       }
     )
+    graph.nodes.unshift({ id: 'interval', type: 'interval', x: -230, y: 0, seconds: 1 })
+    graph.edges.unshift({ id: 'observe', from: 'interval', to: 'poll', port: 'next' })
+    const key = changeKey('flow', 'poll')
     await engine.save(workflow('flow', graph.nodes, graph.edges))
     await engine.enable('flow', true)
-    await vi.waitFor(() => expect(store.state.pollBaselines.flow).toBe(1))
-    expect(store.state.runs).toHaveLength(0)
+    expect(await waitForRun(store)).toMatchObject({
+      status: 'success',
+      steps: [{ nodeId: 'interval' }, { output: { changed: false } }, { output: { value: { v: 1, old: null } } }]
+    })
+    expect(store.state.pollBaselines[key]).toBe(1)
 
     payload = { value: 2 }
+    await vi.waitFor(() => expect(store.state.runs).toHaveLength(2), { timeout: 2500 })
     const run = await waitForRun(store)
     expect(run).toMatchObject({
       source: 'automatic',
-      steps: [{}, { output: { value: { v: 2, old: 1 } } }]
+      steps: [{ nodeId: 'interval' }, { output: { changed: true } }, { output: { value: { v: 2, old: 1 } } }]
     })
-    expect(store.state.pollBaselines.flow).toBe(2)
+    expect(store.state.pollBaselines[key]).toBe(2)
 
-    await new Promise((done) => setTimeout(done, 1300))
-    expect(store.state.runs).toHaveLength(1)
+    await vi.waitFor(() => expect(store.state.runs).toHaveLength(3), { timeout: 2500 })
+    expect(await waitForRun(store)).toMatchObject({
+      status: 'success',
+      steps: [{ nodeId: 'interval' }, { output: { changed: false } }, { output: { value: { v: 2, old: 2 } } }]
+    })
   })
 
   it('修改轮询地址后清空基线', async () => {
@@ -267,22 +284,25 @@ describe('httpPoll 触发器', () => {
       type: 'httpPoll',
       x: 0,
       y: 0,
-      seconds: 60,
       url: 'https://fake_url/v1',
       headers: [],
       jsonPath: '$.v'
     })
+    graph.nodes.unshift({ id: 'manual', type: 'manual', x: -230, y: 0 })
+    graph.edges.unshift({ id: 'observe', from: 'manual', to: 'poll', port: 'next' })
+    const key = changeKey('flow', 'poll')
     const flow = workflow('flow', graph.nodes, graph.edges)
     await engine.save(flow)
-    await engine.enable('flow', true)
-    await vi.waitFor(() => expect(store.state.pollBaselines.flow).toBe(1))
-    await engine.enable('flow', false)
+    await engine.run('flow', undefined, 'saved')
+    expect(store.state.pollBaselines[key]).toBe(1)
     const changed = {
       ...flow,
       nodes: flow.nodes.map((node) => (node.type === 'httpPoll' ? { ...node, url: 'https://fake_url/v2' } : node))
     }
     await engine.save(changed)
-    expect(store.state.pollBaselines).not.toHaveProperty('flow')
+    expect(store.state.pollBaselines[key]).toBeUndefined()
+    await engine.run('flow', undefined, 'saved')
+    expect(store.state.runs[0].steps[1].output).toMatchObject({ changed: false })
   })
 })
 

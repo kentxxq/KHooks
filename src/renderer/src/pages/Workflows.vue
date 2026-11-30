@@ -2,9 +2,12 @@
 import { computed, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useToast } from '@nuxt/ui/composables/useToast'
-import { copy, desktop, errorMessage, nodeIcons, useDesktop } from '../model'
-import { isTrigger, nodeNames } from '../../../shared/workflow'
+import { copy, desktop, errorMessage, useDesktop } from '../model'
+import { nodeIcons, nodeTones } from '../node-icons'
+import { executionEntries, inputOf, isTrigger, validateWorkflow } from '../../../shared/workflow'
+import { builtinWorkflows } from '../../../shared/builtin-workflows'
 import type { Workflow } from '../../../shared/workflow'
+import RunEntryDialog from '../components/RunEntryDialog.vue'
 
 const store = useDesktop()
 const toast = useToast()
@@ -18,14 +21,23 @@ const pending = computed(() => action.value !== undefined || toggling.value !== 
 const deletion = ref<{ id: string; name: string }>()
 const copyDraft = ref<{ source: Workflow; name: string }>()
 
-const trigger = (flow: Workflow) => flow.nodes.find(isTrigger)
+const runChoice = ref<Workflow>()
+const triggers = (flow: Workflow) => flow.nodes.filter(isTrigger)
+const validationErrors = computed(() => {
+  const workflows = store.data?.workflows ?? []
+  return new Map(workflows.map((flow) => [flow.id, validateWorkflow(flow)]))
+})
 
-async function run(flow: Workflow): Promise<void> {
-  if (pending.value || running.has(flow.id) || !trigger(flow)) return
+async function run(flow: Workflow, entryNodeId?: string): Promise<void> {
+  if (pending.value || running.has(flow.id) || validationErrors.value.get(flow.id)) return
+  if (!entryNodeId && executionEntries(flow).length > 1) {
+    runChoice.value = flow
+    return
+  }
   const { id } = flow
   running.add(id)
   try {
-    await desktop.run(id)
+    await desktop.run(id, undefined, undefined, entryNodeId)
     await store.refresh()
   } catch (cause) {
     toast.add({ title: errorMessage(cause), color: 'error' })
@@ -34,8 +46,12 @@ async function run(flow: Workflow): Promise<void> {
   }
 }
 
+function runFrom(entryNodeId: string): void {
+  if (runChoice.value) void run(runChoice.value, entryNodeId)
+}
+
 async function toggleEnabled(flow: Workflow): Promise<void> {
-  if (pending.value || running.has(flow.id)) return
+  if (pending.value || running.has(flow.id) || (!flow.enabled && validationErrors.value.get(flow.id))) return
   toggling.value = flow.id
   try {
     await desktop.enable(flow.id, !flow.enabled)
@@ -123,24 +139,25 @@ async function confirmCopy(): Promise<void> {
 }
 
 const flowSearch = ref('')
-const displayedWorkflows = computed(() => {
-  const list = store.data?.workflows ?? []
+const flowSections = computed(() => {
   const q = flowSearch.value.trim().toLowerCase()
-  if (!q) return list
-  return list.filter((flow) => flow.name.toLowerCase().includes(q))
+  return [
+    { id: 'owned-workflows', name: '自有流程', builtin: false, workflows: store.data?.workflows ?? [] },
+    { id: 'builtin-workflows', name: '系统内置', builtin: true, workflows: builtinWorkflows }
+  ].map(({ workflows, ...section }) => ({
+    ...section,
+    count: workflows.length,
+    workflows: workflows.filter((flow) => flow.name.toLowerCase().includes(q))
+  }))
 })
 </script>
 
 <template>
   <main class="page">
     <div class="page-heading">
-      <div>
-        <h1>流程</h1>
-        <p class="muted">{{ store.data?.workflows.length ?? 0 }} 条流程</p>
-      </div>
+      <h1>流程</h1>
       <div class="actions">
         <UInput
-          v-if="store.data?.workflows.length"
           v-model="flowSearch"
           size="sm"
           icon="i-lucide-search"
@@ -172,41 +189,63 @@ const displayedWorkflows = computed(() => {
       </div>
     </div>
 
-    <div v-if="store.data?.workflows.length" class="flow-grid">
-      <article v-for="flow in displayedWorkflows" :key="flow.id" class="flow-grid-card surface">
+    <section
+      v-for="{ id, name, builtin, count, workflows } in flowSections"
+      :key="id"
+      class="flow-grid flow-section"
+      :aria-labelledby="id"
+    >
+      <h2 :id="id" class="flow-section-heading">{{ name }} <span class="muted">{{ count }} 条</span></h2>
+      <article v-for="flow in workflows" :key="flow.id" class="flow-grid-card surface">
         <RouterLink :to="{ name: 'editor', params: { id: flow.id } }" class="flow-grid-card-body">
           <div class="flow-grid-card-top">
-            <span class="node-icon" :class="trigger(flow)?.type">
-              <UIcon :name="trigger(flow) ? nodeIcons[trigger(flow)!.type] : 'i-lucide-workflow'" mode="svg" />
+            <span
+              class="node-icon"
+              :data-tone="triggers(flow).length === 1 ? nodeTones[triggers(flow)[0].type] : undefined"
+            >
+              <UIcon
+                :name="triggers(flow).length === 1 ? nodeIcons[triggers(flow)[0].type] : 'i-lucide-workflow'"
+                mode="svg"
+              />
             </span>
-            <span class="status" :class="{ online: flow.enabled }">{{ flow.enabled ? '运行中' : '已停用' }}</span>
+            <div class="actions">
+              <span v-if="builtin" class="status">内置只读</span>
+              <span v-if="validationErrors.get(flow.id)" class="status danger" :title="validationErrors.get(flow.id)">
+                配置无效
+              </span>
+              <span v-if="triggers(flow).length" class="status" :class="{ online: flow.enabled }">{{
+                flow.enabled ? '运行中' : '已停用'
+              }}</span>
+            </div>
           </div>
-          <strong class="flow-grid-name" :title="flow.name">{{ flow.name }}</strong>
+          <h3 class="flow-grid-name" :title="flow.name">{{ flow.name }}</h3>
           <div class="flow-grid-meta muted">
-            <span>{{ trigger(flow) ? nodeNames[trigger(flow)!.type] : '未配置触发器' }}</span>
-            <span>·</span>
+            <span v-if="triggers(flow).length">{{ triggers(flow).length }} 个触发器</span>
+            <span v-if="triggers(flow).length">·</span>
             <span>{{ flow.nodes.length }} 个节点</span>
           </div>
         </RouterLink>
         <div class="flow-grid-card-footer">
           <UButton
+            v-if="!builtin && !inputOf(flow)?.fields.length"
             color="neutral"
             variant="outline"
             size="xs"
             icon="i-lucide-play"
             :aria-label="'手动运行流程 ' + flow.name"
             :loading="running.has(flow.id)"
-            :disabled="pending || running.has(flow.id) || !trigger(flow)"
+            :disabled="pending || running.has(flow.id) || Boolean(validationErrors.get(flow.id))"
             @click="run(flow)"
             >运行</UButton
           >
           <UButton
+            v-if="!builtin && triggers(flow).length"
             :color="flow.enabled ? 'success' : 'neutral'"
             variant="soft"
             size="xs"
             :icon="flow.enabled ? 'i-lucide-pause' : 'i-lucide-power'"
             :aria-label="(flow.enabled ? '停用流程 ' : '启用流程 ') + flow.name"
-            :disabled="pending || running.has(flow.id)"
+            :disabled="pending || running.has(flow.id) || (!flow.enabled && Boolean(validationErrors.get(flow.id)))"
             :loading="toggling === flow.id"
             @click="toggleEnabled(flow)"
             >{{ flow.enabled ? '停用' : '启用' }}</UButton
@@ -221,8 +260,10 @@ const displayedWorkflows = computed(() => {
               title="复制流程"
               :disabled="pending"
               @click="requestCopy(flow)"
-            />
+              ><template v-if="builtin">复制</template></UButton
+            >
             <UButton
+              v-if="!builtin"
               color="error"
               variant="ghost"
               size="xs"
@@ -235,14 +276,11 @@ const displayedWorkflows = computed(() => {
           </div>
         </div>
       </article>
-    </div>
-    <div v-else class="surface empty-state">
-      <span class="empty-icon"><UIcon name="i-lucide-workflow" /></span>
-      <h2>暂无流程</h2>
-      <UButton color="neutral" variant="soft" :disabled="pending" icon="i-lucide-plus" @click="create()"
-        >新建流程</UButton
-      >
-    </div>
+      <p v-if="!workflows.length" class="flow-section-empty muted">
+        {{ flowSearch.trim() ? '没有匹配的流程' : '暂无' + name }}
+      </p>
+    </section>
+    <RunEntryDialog :graph="runChoice" @select="runFrom" @close="runChoice = undefined" />
     <UModal
       :open="Boolean(copyDraft)"
       title="复制流程"

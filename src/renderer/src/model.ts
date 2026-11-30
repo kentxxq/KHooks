@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { useToast } from '@nuxt/ui/composables/useToast'
 import type { Desktop, Run, Snapshot } from '../../shared/ipc'
+import { executionEntries, nodeLabel, type FlowNode, type Graph, type NodeComponent } from '../../shared/workflow'
 
 declare global {
   interface Window {
@@ -38,6 +39,24 @@ export const runLabels: Record<Run['status'], string> = {
 
 export { nodeIcons } from './node-icons'
 export const nodeDragType = 'application/x-khooks-node'
+export type LibraryNode = FlowNode['type'] | NodeComponent
+
+export function nodeDragKey(source: LibraryNode): string {
+  return typeof source === 'string' ? source : `component:${source.id}`
+}
+
+export function entryOptions(graph: Graph) {
+  const options = executionEntries(graph).map((node) => ({ label: nodeLabel(graph, node), value: node.id }))
+  const counts = new Map<string, number>()
+  for (const { label } of options) counts.set(label, (counts.get(label) ?? 0) + 1)
+  const indexes = new Map<string, number>()
+  return options.map(({ label, value }) => {
+    if (counts.get(label) === 1) return { label, value }
+    const index = (indexes.get(label) ?? 0) + 1
+    indexes.set(label, index)
+    return { label: `${label} ${index}`, value }
+  })
+}
 
 export function errorMessage(cause: unknown): string {
   return cause instanceof Error

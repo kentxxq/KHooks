@@ -1,11 +1,14 @@
 <script setup lang="ts">
+import RunCallDetails from '../components/RunCallDetails.vue'
+import RunIterationDetails from '../components/RunIterationDetails.vue'
 import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useToast } from '@nuxt/ui/composables/useToast'
 import type { RunSource, RunStep } from '../../../shared/ipc'
 import { nodeLabel, nodeNames, outputFields, type FlowNode } from '../../../shared/workflow'
 import FlowCanvas from '../components/FlowCanvas.vue'
-import { dateTime, nodeIcons, runLabels, useDesktop } from '../model'
+import { dateTime, runLabels, useDesktop } from '../model'
+import { nodeIcons, nodeTones } from '../node-icons'
 
 type OutputMode = 'structured' | 'raw'
 
@@ -15,6 +18,13 @@ const toast = useToast()
 
 const sources: Record<RunSource, string> = { automatic: '自动触发', manual: '手动运行', preview: '草稿试跑' }
 const run = computed(() => store.data?.runs.find((value) => value.id === route.params.id))
+
+const entryLabel = computed(() => {
+  if (!run.value) return
+  const { workflow, entryNodeId, steps } = run.value
+  const node = workflow.nodes.find(({ id }) => id === (entryNodeId ?? steps[0]?.nodeId))
+  return node && nodeLabel(workflow, node)
+})
 
 const selected = ref('')
 const onlyFailed = ref(false)
@@ -158,6 +168,7 @@ async function copyText(text: string, label = '内容'): Promise<void> {
             <small class="muted">
               {{ dateTime(run.startedAt) }}
               <template v-if="run.source"> · {{ sources[run.source] }}</template>
+              <template v-if="entryLabel"> · {{ entryLabel }}</template>
             </small>
           </div>
           <span class="status" :class="{ online: run.status === 'success', danger: run.status === 'failed' }">
@@ -196,7 +207,7 @@ async function copyText(text: string, label = '内容'): Promise<void> {
             @click="selected = step.nodeId"
           >
             <span class="step-idx tabular">{{ stepIndex(step) }}</span>
-            <span class="node-icon mini-icon" :class="step.type">
+            <span class="node-icon mini-icon" :data-tone="nodeTones[step.type as FlowNode['type']]">
               <UIcon :name="stepIcon(step)" mode="svg" />
             </span>
             <span class="step-name truncate">{{ stepLabel(step) }}</span>
@@ -214,7 +225,7 @@ async function copyText(text: string, label = '内容'): Promise<void> {
           <div v-if="result" class="detail-body">
             <div class="detail-header-card">
               <div class="detail-header-top">
-                <span class="node-icon" :class="result.type">
+                <span class="node-icon" :data-tone="nodeTones[result.type as FlowNode['type']]">
                   <UIcon :name="stepIcon(result)" mode="svg" />
                 </span>
                 <div class="min-w-0 flex-1">
@@ -259,6 +270,9 @@ async function copyText(text: string, label = '内容'): Promise<void> {
                 <p class="muted whitespace-pre-wrap wrap-anywhere">{{ result.notification.body }}</p>
               </div>
             </div>
+
+            <RunCallDetails v-if="result.calls?.length" :calls="result.calls" />
+            <RunIterationDetails v-if="result.iterations?.length" :iterations="result.iterations" />
 
             <div v-if="stepData(result) !== undefined" class="output-section">
               <div class="output-bar">

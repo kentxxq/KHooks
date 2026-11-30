@@ -3,10 +3,15 @@ import { dirname } from 'node:path'
 import writeFileAtomic from 'write-file-atomic'
 import type { IpSample, Run, RunSource, Theme } from '../shared/ipc'
 import {
+  changeKey,
   componentSchema,
   createSiteConfig,
   formatFieldRef,
+  isTrigger,
   mapNodeTemplates,
+  upgradeBatchHttp,
+  upgradeBatchNodes,
+  validateWorkflow,
   workflowSchema,
   type NodeComponent,
   type SiteConfig,
@@ -16,10 +21,12 @@ import {
 export type QueuedTask = {
   id: string
   flow: Workflow
+  dependencies?: Workflow[]
   payload: unknown
   allowDisabled: boolean
   runId?: string
   source?: RunSource
+  entryNodeId?: string
 }
 
 export type State = {
@@ -97,6 +104,7 @@ export class Storage {
       throw new Error('本地数据格式无效')
     }
     const state: State = { ...loaded, version: 2 }
+    state.pollBaselines ??= {}
     const upgradeTemplates = loaded.version === 1
     const readWorkflow = (source: unknown): Workflow => {
       const workflow = workflowSchema.parse(source)
@@ -116,11 +124,19 @@ export class Storage {
           if (node.type !== 'ip' || !node.sites.some(isRetiredSite)) continue
           node.sites = migrateSites(node.sites)
           if (node.sites.length === 0) flow.enabled = false
-          delete state.baselines[flow.id]
-          delete state.samples[flow.id]
+          for (const key of [flow.id, changeKey(flow.id, node.id)]) {
+            delete state.baselines[key]
+            delete state.samples[key]
+          }
           migrated = true
         }
-        return [readWorkflow(flow)]
+        const parsed = readWorkflow(flow)
+        if (upgradeBatchNodes(parsed)) migrated = true
+        if (parsed.enabled && (!parsed.nodes.some(isTrigger) || validateWorkflow(parsed))) {
+          parsed.enabled = false
+          migrated = true
+        }
+        return [parsed]
       } catch (error) {
         dropped++
         this.report(`本地流程${label(flow, index)}解析失败，已跳过：${(error as Error).message}`)
@@ -135,6 +151,11 @@ export class Storage {
         }
         const parsed = componentSchema.parse(component)
         if (upgradeTemplates) mapNodeTemplates(parsed.config, migrateTemplate)
+        const upgraded = upgradeBatchHttp(parsed.config)
+        if (upgraded) {
+          parsed.config = upgraded
+          migrated = true
+        }
         return [parsed]
       } catch (error) {
         dropped++
@@ -142,11 +163,20 @@ export class Storage {
         return []
       }
     })
-    state.pollBaselines ??= {}
     state.clockDates ??= {}
+    for (const flow of state.workflows) {
+      if (!Object.hasOwn(state.clockDates, flow.id)) continue
+      const timer = flow.nodes.find((node) => node.type === 'interval')
+      if (timer) {
+        const key = changeKey(flow.id, timer.id)
+        state.clockDates[key] ??= state.clockDates[flow.id]
+      }
+      delete state.clockDates[flow.id]
+      migrated = true
+    }
     state.queue = (Array.isArray(state.queue) ? state.queue : []).flatMap((task, index) => {
       try {
-        return [{ ...task, flow: readWorkflow(task.flow) }]
+        return [{ ...task, flow: readWorkflow(task.flow), dependencies: task.dependencies?.map(readWorkflow) }]
       } catch (error) {
         dropped++
         this.report(`本地排队任务（流程${label(task?.flow, index)}）解析失败，已丢弃：${(error as Error).message}`)

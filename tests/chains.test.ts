@@ -2,7 +2,7 @@ import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test'
 import type { Run } from '../src/shared/ipc'
-import type { FlowEdge, FlowNode } from '../src/shared/workflow'
+import { changeKey, type FlowEdge, type FlowNode } from '../src/shared/workflow'
 import {
   cleanupResources,
   createEngine,
@@ -95,12 +95,12 @@ describe('触发器与节点的组合链路', () => {
     const { store } = await createStore()
     const engine = createEngine({ store, notify })
     const nodes: FlowNode[] = [
+      { id: 'interval', type: 'interval', x: -230, y: 0, seconds: 1 },
       {
         id: 'poll',
         type: 'httpPoll',
         x: 0,
         y: 0,
-        seconds: 1,
         url: base + '/state',
         headers: [],
         jsonPath: '$.state'
@@ -120,7 +120,14 @@ describe('触发器与节点的组合链路', () => {
         y: 0,
         field: 'map.value.flag',
         operator: 'eq',
-        value: '"ready"'
+        value: '"ready"',
+        group: {
+          match: 'all',
+          rules: [
+            { field: 'map.value.flag', operator: 'eq', value: '"ready"' },
+            { field: 'poll.changed', operator: 'eq', value: 'true' }
+          ]
+        }
       },
       {
         id: 'notify',
@@ -141,6 +148,7 @@ describe('触发器与节点的组合链路', () => {
       }
     ]
     const edges: FlowEdge[] = [
+      { id: 'observe', from: 'interval', to: 'poll', port: 'next' },
       { id: 'a', from: 'poll', to: 'map', port: 'next' },
       { id: 'b', from: 'map', to: 'gate', port: 'next' },
       { id: 'yes-notify', from: 'gate', to: 'notify', port: 'yes' },
@@ -148,18 +156,26 @@ describe('触发器与节点的组合链路', () => {
     ]
     await engine.save(workflow('flow', nodes, edges))
     await engine.enable('flow', true)
-    await vi.waitFor(() => expect(store.state.pollBaselines.flow).toBe('idle'))
+    expect(step(await waitForRun(store), 'gate')?.output).toEqual({ matched: false })
+    expect(store.state.pollBaselines[changeKey('flow', 'poll')]).toBe('idle')
+    expect(notify).not.toHaveBeenCalled()
     payload = { state: 'ready' }
+    await vi.waitFor(() => expect(store.state.runs).toHaveLength(2), { timeout: 2500 })
     const run = await waitForRun(store)
     expect(run).toMatchObject({ source: 'automatic', status: 'success' })
     expect(run.edges).toEqual(expect.arrayContaining(['a', 'b', 'yes-notify', 'yes-save']))
-    expect(step(run, 'poll')?.output).toMatchObject({ status: 200 })
+    expect(step(run, 'poll')?.output).toMatchObject({ status: 200, changed: true })
     expect(step(run, 'map')?.output).toEqual({ value: { flag: 'ready' } })
     expect(step(run, 'gate')?.output).toEqual({ matched: true })
     expect(step(run, 'notify')?.output).toEqual({ sent: true })
     expect(step(run, 'notify')?.notification).toEqual({ title: '状态 ready', body: '已就绪' })
     expect(notify).toHaveBeenCalledWith('状态 ready', '已就绪')
     expect(JSON.parse(await readFile(join(dir, 'state.json'), 'utf8'))).toEqual({ flag: 'ready' })
+    await vi.waitFor(() => expect(store.state.runs).toHaveLength(3), { timeout: 2500 })
+    const unchanged = await waitForRun(store)
+    expect(step(unchanged, 'gate')?.output).toEqual({ matched: false })
+    expect(step(unchanged, 'notify')).toBeUndefined()
+    expect(notify).toHaveBeenCalledTimes(1)
   })
 
   it('定时触发后写入文件、再读回文件内容并提交', async () => {
@@ -234,7 +250,7 @@ describe('触发器与节点的组合链路', () => {
     expect(triggeredAt).toBeTruthy()
     expect(await readFile(file, 'utf8')).toBe('触发时间 ' + triggeredAt)
     expect(JSON.parse(uploaded)).toEqual({ text: '触发时间 ' + triggeredAt })
-    expect(store.state.clockDates.flow).toEqual(['2026-11-20T09:30'])
+    expect(store.state.clockDates[changeKey('flow', 'clock')]).toEqual(['2026-11-20T09:30'])
   })
 
   it('系统事件经条件判断后提交 HTTP 请求', async () => {

@@ -1,12 +1,39 @@
 import { open, stat } from 'node:fs/promises'
+import { isIPv4 } from 'node:net'
 import { isAbsolute, normalize } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
 import writeFileAtomic from 'write-file-atomic'
+import { JSONPath } from 'jsonpath-plus'
 import type { RunStep } from '../shared/ipc'
-import { evaluate, parseHttpUrl, readField, renderJson, renderTemplate, type FlowNode } from '../shared/workflow'
+import {
+  batchScope,
+  evaluate,
+  parseHttpUrl,
+  readField,
+  renderExpression,
+  renderJson,
+  renderTemplate,
+  type FlowNode
+} from '../shared/workflow'
+import { collectBatch, type BatchResult } from './batch'
 import { fetchData, runLlm, type AiOptions, type Fetch } from './network'
 
-type Action = Exclude<FlowNode, { type: 'manual' | 'interval' | 'ip' | 'fileWatch' | 'httpPoll' | 'system' }>
+type Action = Exclude<
+  FlowNode,
+  {
+    type:
+      | 'manual'
+      | 'interval'
+      | 'ip'
+      | 'fileWatch'
+      | 'httpPoll'
+      | 'system'
+      | 'input'
+      | 'call'
+      | 'parallel'
+      | 'valueChange'
+  }
+>
 type Outputs = Record<string, unknown>
 
 function convert(value: unknown, mode: 'keep' | 'text' | 'number' | 'boolean'): unknown {
@@ -69,7 +96,9 @@ export async function executeAction(
       details.host = url.host
       let headers: Headers
       try {
-        headers = new Headers(node.headers.map(({ name, value }) => [name, renderTemplate(value, outputs)]))
+        headers = new Headers(
+          node.headers.map(({ name, value }): [string, string] => [name, renderTemplate(value, outputs)])
+        )
       } catch {
         throw new Error('HTTP 请求头无效')
       }
@@ -78,11 +107,88 @@ export async function executeAction(
         body = JSON.stringify(renderJson(JSON.parse(node.body), outputs))
         if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
       }
-      return fetchData(services.fetcher, url, { method: node.method, headers, body }, signal, {
-        onStatus: (status) => {
-          details.status = status
+      return fetchData(
+        services.fetcher,
+        url,
+        { method: node.method, headers, body, cache: node.noStore ? 'no-store' : undefined },
+        signal,
+        {
+          timeoutMs: node.timeoutMs,
+          onStatus: (status) => {
+            details.status = status
+          }
         }
-      })
+      )
+    }
+    case 'output':
+      return Object.fromEntries(
+        Object.entries(node.fields).map(([key, value]) => [key, renderExpression(value, outputs)])
+      )
+    case 'extract': {
+      if (node.batch) {
+        const items = renderExpression(node.batch.items, outputs)
+        if (!Array.isArray(items)) throw new Error('批量提取需要结果数组')
+        const extract = { ...node, batch: undefined }
+        const fields = node.batch.fields
+        const results = await collectBatch(items, signal, async (item) => {
+          const row = item as BatchResult | null
+          if (!row || typeof row !== 'object' || !Object.hasOwn(row, 'item'))
+            throw new Error('批量提取需要请求或遍历结果')
+          if (row.error !== undefined) throw new Error(row.error)
+          const scope = { ...outputs, [batchScope]: { item: row } }
+          const { value } = (await executeAction(extract, scope, signal, services, {})) as { value: unknown }
+          if (!fields) return value
+          const projected = { ...scope, [batchScope]: { item: row, value } }
+          return Object.fromEntries(
+            Object.entries(fields).map(([key, expression]) => [key, renderExpression(expression, projected)])
+          )
+        })
+        return { results: results.map((row) => ({ ...row, item: (row.item as BatchResult | null)?.item })) }
+      }
+      let value = renderExpression(node.value, outputs)
+      const mode = renderTemplate(node.mode, outputs)
+      const selector = renderTemplate(node.selector, outputs)
+      if (mode === 'json') {
+        if (!selector.startsWith('$')) throw new Error('JSONPath 必须以 $ 开头')
+        let matches: unknown[]
+        try {
+          if (typeof value === 'string') value = JSON.parse(value)
+          matches = JSONPath<unknown[]>({
+            path: selector,
+            json: value as string | number | boolean | object | null,
+            eval: false,
+            wrap: true
+          })
+        } catch {
+          throw new Error('输入不是有效 JSON，或 JSONPath 无法解析')
+        }
+        if (matches.length !== 1 || matches[0] === undefined) throw new Error('JSONPath 必须匹配一个值')
+        value = matches[0]
+      } else if (mode === 'text') {
+        if (typeof value !== 'string') throw new Error('提取需要文本')
+        value = selector ? new RegExp(selector).exec(value.trim())?.[1] : value.trim()
+        if (value === undefined) throw new Error('文本未匹配到捕获组')
+      } else {
+        throw new Error('提取模式无效')
+      }
+      if (node.check === 'ipv4') {
+        if (typeof value !== 'string' || !isIPv4(value.trim())) throw new Error('未提取到有效 IPv4')
+        value = value.trim()
+      }
+      return { value }
+    }
+    case 'vote': {
+      const items = renderExpression(node.items, outputs)
+      if (!Array.isArray(items)) throw new Error('计票需要数组')
+      const counts = new Map<string, number>()
+      for (const item of items) {
+        const value: unknown = node.field ? readField({ item }, `item.${node.field}`) : item
+        if (typeof value === 'string' && value) counts.set(value, (counts.get(value) ?? 0) + 1)
+      }
+      const winnerVotes = [...counts.values()].reduce((highest, count) => Math.max(highest, count), 0)
+      const winners = [...counts.keys()].filter((key) => counts.get(key) === winnerVotes)
+      if (winners.length !== 1) throw new Error(winnerVotes ? '最高票平票' : '没有有效的计票结果')
+      return { winner: winners[0], winnerVotes, votes: Object.fromEntries(counts) }
     }
     case 'data':
       return {

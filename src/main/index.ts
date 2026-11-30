@@ -22,9 +22,16 @@ import { Engine } from './engine'
 import { generateGraph, probe, testAiService, type Fetch } from './network'
 import { Storage } from './storage'
 import { WindowsEvents } from './windows-events'
-import { parseRunnableGraph, Workflows } from './workflows'
+import { parseAiGraph, Workflows } from './workflows'
 import { startWorkflowCli } from './workflow-cli'
-import { componentSchema, graphSchema, parseHttpUrl, siteConfig, zodMessage } from '../shared/workflow'
+import {
+  componentSchema,
+  graphSchema,
+  parseHttpUrl,
+  siteConfig,
+  upgradeBatchHttp,
+  zodMessage
+} from '../shared/workflow'
 import type { Desktop, Invocation, Settings, Theme, Update } from '../shared/ipc'
 import {
   appUserModelId,
@@ -391,13 +398,23 @@ function registerIpc(): void {
   bind('getWorkflow', async (id) => workflows.get(idSchema.parse(id)))
   bind('saveComponent', async (input) => {
     const component = componentSchema.parse({ ...input, id: randomUUID() })
+    if (component.config.type === 'ip') throw new Error('请使用内置「查询公网 IP」工作流')
+    component.config = upgradeBatchHttp(component.config) ?? component.config
     await store.change((state) => {
       state.components.push(component)
     })
   })
   bind('remove', (id) => engine.remove(idSchema.parse(id)))
   bind('enable', (id, enabled) => engine.enable(idSchema.parse(id), z.boolean().parse(enabled)))
-  bind('run', (id, draft) => engine.run(idSchema.parse(id), draft, draft === undefined ? 'saved' : 'preview'))
+  bind('run', (id, draft, inputs, entryNodeId) =>
+    engine.run(
+      idSchema.parse(id),
+      draft,
+      draft === undefined ? 'saved' : 'preview',
+      inputs === undefined ? {} : z.record(z.string(), z.json()).parse(inputs),
+      idSchema.optional().parse(entryNodeId)
+    )
+  )
   bind('pickPath', async (input) => {
     const target = z.enum(['file', 'directory', 'write']).parse(input)
     if (!window) return
@@ -462,13 +479,13 @@ function registerIpc(): void {
   })
   bind('generate', async (value) => {
     const graph = await generateGraph(getAiOptions(), aiPrompt.parse(value), fetcher)
-    return workflows.createFromGraph(graph)
+    return workflows.createFromGraph(parseAiGraph(graph))
   })
   bind('revise', async (value, draft) => {
     const input = aiDraft.safeParse(draft)
     if (!input.success) throw new Error('当前草稿格式无效：' + zodMessage(input.error))
     const graph = await generateGraph(getAiOptions(), aiPrompt.parse(value), fetcher, input.data)
-    return parseRunnableGraph(graph)
+    return parseAiGraph(graph, input.data)
   })
   bind('update', async (action) => {
     if (!app.isPackaged || update.state === 'installing') return update
@@ -552,7 +569,7 @@ if (!app.requestSingleInstanceLock()) {
       if (!process.argv.includes('--hidden')) openWindow()
       powerMonitor.on('suspend', () => engine.stop())
       powerMonitor.on('resume', () => {
-        if (!draining) engine.start(false)
+        if (!draining) engine.start()
       })
       engine.start()
       workflowCli = startWorkflowCli(app.getPath('userData'), workflows, console.error).catch((cause: unknown) => {
