@@ -17,6 +17,25 @@ export const methods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'] as cons
 export const operators = ['eq', 'ne', 'gt', 'gte', 'lt', 'lte', 'exists', 'contains', 'startsWith', 'endsWith'] as const
 export const busyPolicies = { skip: '忙碌跳过', queue: '持久排队', latest: '中断并运行最新事件' } as const
 export const fileEvents = { added: '新增', changed: '修改', removed: '删除' } as const
+const fileChangeFields = {
+  event: '文件事件',
+  path: '路径',
+  relativePath: '相对路径',
+  name: '名称',
+  isDirectory: '是否目录',
+  size: '文件大小',
+  modifiedAt: '修改时间'
+} as const
+export type FileChange = {
+  event: keyof typeof fileEvents
+  path: string
+  relativePath: string
+  name: string
+  isDirectory: boolean
+  size: number | null
+  modifiedAt: string
+}
+export type FileWatchOutput = { watchPath: string; detectedAt: string; changes: FileChange[] }
 export const systemEvents = {
   playing: '开始播放',
   stopped: '停止播放',
@@ -55,6 +74,7 @@ const nodeConfigs = [
     type: z.literal('fileWatch'),
     path,
     target: z.enum(['file', 'directory']),
+    recursive: z.boolean().optional(),
     events: z.array(z.enum(keys(fileEvents))).max(3)
   }),
   z.strictObject({
@@ -101,6 +121,14 @@ const nodeConfigs = [
   }),
   z.strictObject({ type: z.literal('fileRead'), path, format, ...actions }),
   z.strictObject({ type: z.literal('fileWrite'), path, format, content: z.string(), ...actions }),
+  z.strictObject({
+    type: z.literal('fileCopy'),
+    source: path,
+    destination: path,
+    overwrite: z.boolean(),
+    mirror: z.boolean(),
+    ...actions
+  }),
   z.strictObject({
     type: z.literal('llm'),
     system: z.string().max(32000),
@@ -157,6 +185,7 @@ const [
   http,
   fileRead,
   fileWrite,
+  fileCopy,
   llm,
   input,
   output,
@@ -180,6 +209,7 @@ export const nodeSchema = z.discriminatedUnion('type', [
   http.extend(nodeBase),
   fileRead.extend(nodeBase),
   fileWrite.extend(nodeBase),
+  fileCopy.extend(nodeBase),
   llm.extend(nodeBase),
   input.extend(nodeBase),
   output.extend(nodeBase),
@@ -228,6 +258,7 @@ export const nodeNames = {
   notification: 'Windows 通知',
   fileRead: '读取文件',
   fileWrite: '写入文件',
+  fileCopy: '复制文件或文件夹',
   llm: '大模型',
   input: '输入',
   output: '输出',
@@ -255,7 +286,7 @@ export function createNode(type: FlowNode['type'], id: string, x: number, y: num
     case 'interval':
       return { ...base, type, seconds: 60 }
     case 'fileWatch':
-      return { ...base, type, path: '', target: 'directory', events: ['added', 'changed', 'removed'] }
+      return { ...base, type, path: '', target: 'directory', recursive: false, events: ['added', 'changed', 'removed'] }
     case 'httpPoll':
       return { ...base, type, url: '', headers: [], jsonPath: '' }
     case 'system':
@@ -274,6 +305,8 @@ export function createNode(type: FlowNode['type'], id: string, x: number, y: num
       return { ...base, type, path: '', format: 'text' }
     case 'fileWrite':
       return { ...base, type, path: '', format: 'text', content: '' }
+    case 'fileCopy':
+      return { ...base, type, source: '', destination: '', overwrite: false, mirror: false }
     case 'llm':
       return { ...base, type, system: '', prompt: '', format: 'text' }
     case 'input':
@@ -678,6 +711,12 @@ export function validateWorkflow(graph: Graph): string | undefined {
         }
       }
     }
+    if (node.type === 'fileCopy') {
+      const paths = [node.source.trim(), node.destination.trim()]
+      if (paths.some((path) => !isAbsoluteFilePath(path) && !exactFieldRef(path)))
+        return '复制节点需要绝对路径或上游路径引用'
+      if (paths.flatMap(fieldRefs).some((field) => !validRef(field))) return '复制节点只能引用上游字段'
+    }
     if (node.type === 'llm') {
       if (!node.prompt.trim()) return '请输入用户提示'
       if ([node.system, node.prompt].flatMap(fieldRefs).some((field) => !validRef(field)))
@@ -712,7 +751,11 @@ export function validateWorkflow(graph: Graph): string | undefined {
 }
 
 export function inferArrayItemKeys(graph: Graph, nodeId: string, expression: string): string[] {
-  const source = parentsOf(graph, nodeId).find((item) => exactFieldRef(expression) === `${item.id}.value`)
+  const reference = exactFieldRef(expression)
+  const parents = parentsOf(graph, nodeId)
+  if (parents.some((item) => item.type === 'fileWatch' && reference === `${item.id}.changes`))
+    return keys(fileChangeFields)
+  const source = parents.find((item) => reference === `${item.id}.value`)
   const literal = source?.type === 'data' && !source.mapping ? source.value : expression
   try {
     const values: unknown = JSON.parse(literal)
@@ -785,10 +828,9 @@ export function outputFields(
       ]
     case 'fileWatch':
       return [
-        { key: 'event', label: '文件事件' },
-        { key: 'path', label: '路径' },
-        { key: 'isDirectory', label: '是否目录' },
-        { key: 'triggeredAt', label: '触发时间' }
+        { key: 'watchPath', label: '监听路径' },
+        { key: 'detectedAt', label: '检测时间' },
+        { key: 'changes', label: '变化列表' }
       ]
     case 'system':
       return [
@@ -806,6 +848,12 @@ export function outputFields(
       return [
         { key: 'path', label: '文件路径' },
         { key: 'bytes', label: '写入字节数' }
+      ]
+    case 'fileCopy':
+      return [
+        { key: 'source', label: '源路径' },
+        { key: 'destination', label: '目标路径' },
+        { key: 'isDirectory', label: '是否目录' }
       ]
     case 'llm':
       return [{ key: 'value', label: '模型输出' }]

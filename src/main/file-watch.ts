@@ -1,16 +1,23 @@
 import { watch, type FSWatcher } from 'node:fs'
-import { readdir, stat } from 'node:fs/promises'
-import { dirname, join, normalize } from 'node:path'
-import { type fileEvents, type FlowNode } from '../shared/workflow'
+import { lstat, readdir } from 'node:fs/promises'
+import { basename, dirname, join, normalize, relative, sep } from 'node:path'
+import type { FileChange, FileWatchOutput, FlowNode } from '../shared/workflow'
 
 type Node = Extract<FlowNode, { type: 'fileWatch' }>
-type Entry = { directory: boolean; stamp: string }
-type Change = { event: keyof typeof fileEvents; path: string; isDirectory: boolean; triggeredAt: string }
+type Entry = Pick<FileChange, 'isDirectory' | 'size' | 'modifiedAt'> & { identity: string; stamp: string }
+type Subscription = { path: string; identity: string; watcher: FSWatcher }
 
 async function entry(path: string): Promise<Entry | undefined> {
   try {
-    const info = await stat(path, { bigint: true })
-    return { directory: info.isDirectory(), stamp: [info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':') }
+    const info = await lstat(path, { bigint: true })
+    if (!info.isDirectory() && !info.isFile()) return
+    return {
+      identity: [info.dev, info.ino, info.birthtimeNs].join(':'),
+      stamp: [info.size, info.mtimeNs, info.ctimeNs].join(':'),
+      isDirectory: info.isDirectory(),
+      size: info.isFile() ? Number(info.size) : null,
+      modifiedAt: info.mtime.toISOString()
+    }
   } catch (error) {
     if (['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) return
     throw error
@@ -20,136 +27,192 @@ async function entry(path: string): Promise<Entry | undefined> {
 export function watchFiles(
   node: Node,
   signal: AbortSignal,
-  submit: (change: Change) => void,
+  submit: (output: FileWatchOutput) => void,
   report: (message: string) => void
 ): void {
   const path = normalize(node.path)
+  const recursive = node.target === 'directory' && node.recursive === true
   let previous: Map<string, Entry> | undefined
-  let directory: string | undefined
-  let watcher: FSWatcher | undefined
+  let parent: Subscription | undefined
+  let contents: Subscription | undefined
   let timer: ReturnType<typeof setTimeout> | undefined
+  let retry: ReturnType<typeof setTimeout> | undefined
+  let retries = 0
   let reading = false
-  let pending = false
+  let batch: { quiet: number; limit: number } | undefined
   let lastError = ''
-  // quiet:合并窗口,每次事件顺延;limit:同一路径突发的最长等待,超时强制放行一次。
-  const quietAt = new Map<string, { quiet: number; limit: number }>()
-  const pathKey = (value: string) => (process.platform === 'win32' ? value.toLowerCase() : value)
 
-  function refresh(delay = 300): void {
-    if (signal.aborted || timer) return
-    timer = setTimeout(() => {
-      timer = undefined
-      void scan()
-    }, delay)
+  function schedule(): void {
+    clearTimeout(timer)
+    if (signal.aborted || reading || !batch) return
+    timer = setTimeout(() => void scan(), Math.max(0, Math.min(batch.quiet, batch.limit) - Date.now()))
   }
 
-  function follow(target: string): void {
-    if (directory === target && watcher) return
-    watcher?.close()
-    watcher = undefined
-    directory = target
-    try {
-      const current = watch(target, (_, name) => {
-        if (name) {
-          const candidate = pathKey(join(target, name))
-          if (target === path || candidate === pathKey(path)) {
-            const now = Date.now()
-            const pending = quietAt.get(candidate)
-            quietAt.set(candidate, {
-              quiet: now + 300,
-              limit: pending && pending.limit > now ? pending.limit : now + 5000
-            })
-          }
-        }
-        refresh()
-      })
-      watcher = current
-      current.on('error', () => {
-        current.close()
-        if (watcher === current) watcher = undefined
-        refresh()
-      })
-    } catch {
-      /* 目录重新可访问时由定期扫描重新绑定。 */
+  function notify(): void {
+    if (signal.aborted) return
+    const now = Date.now()
+    batch = { quiet: now + 300, limit: batch?.limit ?? now + 5000 }
+    schedule()
+  }
+
+  function recover(error: unknown): void {
+    if (signal.aborted) return
+    const message = error instanceof Error ? error.message : String(error)
+    if (message !== lastError) report('文件监听失败：' + message)
+    lastError = message
+    if (!retry && retries < 5) {
+      retry = setTimeout(
+        () => {
+          retry = undefined
+          notify()
+        },
+        1000 * 2 ** retries++
+      )
     }
+  }
+
+  function follow(kind: 'parent' | 'contents', target: string | undefined, info: Entry | undefined): void {
+    const current = kind === 'parent' ? parent : contents
+    if (current && current.path === target && current.identity === info?.identity) return
+    current?.watcher.close()
+    if (kind === 'parent') parent = undefined
+    else contents = undefined
+    if (!target || !info || signal.aborted) return
+
+    const nextPart = relative(target, path).split(sep)[0]
+    const sameName = (name: string) =>
+      process.platform === 'win32' ? name.toLowerCase() === nextPart.toLowerCase() : name === nextPart
+    const watcher = watch(target, { recursive: kind === 'contents' && recursive }, (_, name) => {
+      if (kind === 'contents' || !name || sameName(name)) notify()
+    })
+    const subscription = { path: target, identity: info.identity, watcher }
+    if (kind === 'parent') parent = subscription
+    else contents = subscription
+    watcher.on('error', (error) => {
+      if ((kind === 'parent' ? parent : contents) !== subscription) return
+      watcher.close()
+      if (kind === 'parent') parent = undefined
+      else contents = undefined
+      recover(error)
+    })
+  }
+
+  async function bindParent(): Promise<void> {
+    let candidate = dirname(path)
+    if (candidate === path) return
+    for (;;) {
+      const info = await entry(candidate)
+      if (info?.isDirectory) {
+        follow('parent', candidate, info)
+        return
+      }
+      const ancestor = dirname(candidate)
+      if (ancestor === candidate) break
+      candidate = ancestor
+    }
+    follow('parent', undefined, undefined)
+    throw new Error('找不到可监听的父目录')
+  }
+
+  async function snapshot(root: Entry | undefined): Promise<Map<string, Entry>> {
+    const entries = new Map<string, Entry>()
+    if (node.target === 'file') {
+      if (root && !root.isDirectory) entries.set(path, root)
+      return entries
+    }
+    if (!root?.isDirectory) return entries
+
+    const directories = [path]
+    while (directories.length) {
+      signal.throwIfAborted()
+      const directory = directories.pop()!
+      let names: string[]
+      try {
+        names = await readdir(directory)
+      } catch (error) {
+        if (['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) continue
+        throw error
+      }
+      for (const name of names) {
+        signal.throwIfAborted()
+        const child = join(directory, name)
+        const info = await entry(child)
+        if (!info) continue
+        entries.set(child, info)
+        if (recursive && info.isDirectory) directories.push(child)
+      }
+    }
+    return entries
   }
 
   async function scan(): Promise<void> {
-    if (signal.aborted) return
-    if (reading) {
-      pending = true
-      return
-    }
+    if (signal.aborted || reading) return
     reading = true
+    batch = undefined
     try {
-      const entries = new Map<string, Entry>()
+      await bindParent()
       const root = await entry(path)
+      follow('contents', node.target === 'directory' && root?.isDirectory ? path : undefined, root)
+      if (dirname(path) === path && !contents) throw new Error('找不到可监听的根目录')
+      const current = await snapshot(root)
       if (signal.aborted) return
-      follow(node.target === 'directory' && root?.directory ? path : dirname(path))
-      if (node.target === 'file' && root && !root.directory) entries.set(path, root)
-      if (node.target === 'directory' && root?.directory) {
-        for (const name of await readdir(path)) {
-          if (signal.aborted) return
-          const child = join(path, name)
-          const info = await entry(child)
-          if (info) entries.set(child, info)
-        }
+
+      if ((parent || dirname(path) === path) && (node.target !== 'directory' || !root?.isDirectory || contents)) {
+        clearTimeout(retry)
+        retry = undefined
+        retries = 0
+        lastError = ''
       }
-      if (signal.aborted) return
       const old = previous
-      const now = Date.now()
-      let next = Infinity
-      for (const [key, slot] of quietAt) {
-        // 合并窗口过期或到达突发上限都放行;放行后下一次事件重新起算 limit。
-        if (slot.quiet <= now || slot.limit <= now) quietAt.delete(key)
-        else next = Math.min(next, slot.quiet, slot.limit)
+      previous = current
+      if (!old) return
+
+      const changes: FileChange[] = []
+      function add(event: FileChange['event'], filePath: string, info: Entry): void {
+        if (!node.events.includes(event)) return
+        const name = basename(filePath)
+        const { isDirectory, size, modifiedAt } = info
+        changes.push({
+          event,
+          path: filePath,
+          relativePath: node.target === 'file' ? name : relative(path, filePath),
+          name,
+          isDirectory,
+          size,
+          modifiedAt
+        })
       }
-      if (Number.isFinite(next)) refresh(next - now)
-      lastError = ''
-      if (!old) {
-        previous = entries
-        return
+
+      for (const [filePath, info] of old) {
+        if (!current.has(filePath)) add('removed', filePath, info)
       }
-      const triggeredAt = new Date().toISOString()
-      function emit(event: Change['event'], path: string, info: Entry): void {
-        if (node.events.includes(event)) submit({ event, path, isDirectory: info.directory, triggeredAt })
+      for (const [filePath, info] of current) {
+        const before = old.get(filePath)
+        if (!before) add('added', filePath, info)
+        else if (
+          before.identity !== info.identity ||
+          before.stamp !== info.stamp ||
+          before.isDirectory !== info.isDirectory
+        )
+          add('changed', filePath, info)
       }
-      for (const [path, info] of old) {
-        if (entries.has(path)) continue
-        if (quietAt.has(pathKey(path))) entries.set(path, info)
-        else emit('removed', path, info)
-      }
-      for (const [path, info] of entries) {
-        const before = old.get(path)
-        if (quietAt.has(pathKey(path))) {
-          if (before) entries.set(path, before)
-          else entries.delete(path)
-        } else if (!before) emit('added', path, info)
-        else if (before.stamp !== info.stamp || before.directory !== info.directory) emit('changed', path, info)
-      }
-      previous = entries
+      if (changes.length) submit({ watchPath: path, detectedAt: new Date().toISOString(), changes })
     } catch (error) {
-      const message = (error as Error).message
-      if (!signal.aborted && message !== lastError) report('文件监听失败：' + message)
-      lastError = message
+      recover(error)
     } finally {
       reading = false
-      if (pending) {
-        pending = false
-        refresh()
-      }
+      schedule()
     }
   }
 
-  const fallback = setInterval(() => {
-    if (!timer) void scan()
-  }, 2000)
+  if (signal.aborted) return
   signal.addEventListener(
     'abort',
     () => {
-      watcher?.close()
+      parent?.watcher.close()
+      contents?.watcher.close()
       clearTimeout(timer)
-      clearInterval(fallback)
+      clearTimeout(retry)
     },
     { once: true }
   )

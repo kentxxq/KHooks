@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vite-plus/test'
 import { watchFiles } from '../src/main/file-watch'
 import { Storage } from '../src/main/storage'
 import { WindowsEvents, eventSchema } from '../src/main/windows-events'
-import { changeKey, type FlowEdge, type FlowNode } from '../src/shared/workflow'
+import { changeKey, type FileChange, type FlowEdge, type FlowNode } from '../src/shared/workflow'
 import {
   cleanupResources,
   createEngine,
@@ -80,7 +80,7 @@ describe('manual 触发器', () => {
     await expect(engine.run('flow', draft, 'preview')).rejects.toThrow('请先停用流程')
   })
 
-  it('文件监听的手动运行使用手动事件载荷', async () => {
+  it('文件监听的手动运行返回监听路径和空批次', async () => {
     const { store } = await createStore()
     const engine = createEngine({ store })
     const dir = await tempDir('watch-')
@@ -96,7 +96,7 @@ describe('manual 触发器', () => {
     await engine.save(workflow('flow', graph.nodes, graph.edges))
     await engine.run('flow', undefined, 'saved')
     expect(store.state.runs[0].steps[0]).toMatchObject({
-      output: { event: 'manual', path: dir, isDirectory: true }
+      output: { watchPath: dir, detectedAt: expect.any(String), changes: [] }
     })
   })
 })
@@ -258,7 +258,7 @@ describe('fileWatch 触发器', () => {
     const dir = await tempDir('watch-')
     const file = join(dir, 'a.txt')
     await writeFile(file, 'one')
-    const changes: { event: string; path: string; isDirectory: boolean }[] = []
+    const changes: FileChange[] = []
     const controller = new AbortController()
     watchFiles(
       {
@@ -271,7 +271,7 @@ describe('fileWatch 触发器', () => {
         events: ['added', 'changed', 'removed']
       },
       controller.signal,
-      (change) => changes.push(change),
+      (batch) => changes.push(...batch.changes),
       () => {}
     )
     try {
@@ -307,7 +307,7 @@ describe('fileWatch 触发器', () => {
 
   it('只上报配置的事件类型，并忽略子目录内部文件', async () => {
     const dir = await tempDir('watch-')
-    const changes: { event: string; path: string; isDirectory: boolean }[] = []
+    const changes: FileChange[] = []
     const controller = new AbortController()
     watchFiles(
       {
@@ -320,7 +320,7 @@ describe('fileWatch 触发器', () => {
         events: ['added']
       },
       controller.signal,
-      (change) => changes.push(change),
+      (batch) => changes.push(...batch.changes),
       () => {}
     )
     try {
@@ -356,7 +356,7 @@ describe('fileWatch 触发器', () => {
         target: 'directory',
         events: ['changed']
       },
-      { id: 'set', type: 'data', x: 230, y: 0, value: '{"event":"@{watch.event}"}' }
+      { id: 'set', type: 'data', x: 230, y: 0, value: '{"event":"@{watch.changes.0.event}"}' }
     )
     await engine.save(workflow('flow', graph.nodes, graph.edges))
     await engine.enable('flow', true)
@@ -367,7 +367,7 @@ describe('fileWatch 触发器', () => {
       source: 'automatic',
       status: 'success',
       steps: [
-        { nodeId: 'watch', output: { event: 'changed', path: file } },
+        { nodeId: 'watch', output: { watchPath: dir, changes: [{ event: 'changed', path: file }] } },
         { nodeId: 'set', output: { value: { event: 'changed' } } }
       ]
     })

@@ -13,6 +13,7 @@ export const nodeIcons = {
   notification: 'i-lucide-bell',
   fileRead: 'i-lucide-file-text',
   fileWrite: 'i-lucide-file-pen-line',
+  fileCopy: 'i-lucide-copy',
   llm: 'i-lucide-brain',
   input: 'i-lucide-log-in',
   output: 'i-lucide-log-out',
@@ -44,6 +45,7 @@ export const nodeTones = {
   notification: 'action',
   fileRead: 'action',
   fileWrite: 'action',
+  fileCopy: 'action',
   llm: 'action',
   call: 'workflow'
 } as const satisfies Record<FlowNode['type'], 'trigger' | 'neutral' | 'logic' | 'action' | 'workflow'>

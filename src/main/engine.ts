@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
+import { normalize } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
 import type { Run, RunCall, RunStep } from '../shared/ipc'
 import { builtinWorkflow } from '../shared/builtin-workflows'
@@ -20,6 +21,7 @@ import {
   workflowReference,
   zodMessage,
   type ChangeNode,
+  type FileWatchOutput,
   type FlowEdge,
   type FlowNode,
   type Graph,
@@ -70,7 +72,7 @@ function manualPayload(entry: FlowNode, inputs: Record<string, unknown>): unknow
     case 'input':
       return inputs
     case 'fileWatch':
-      return { event: 'manual', triggeredAt, path: entry.path, isDirectory: entry.target === 'directory' }
+      return { watchPath: normalize(entry.path), detectedAt: triggeredAt, changes: [] } satisfies FileWatchOutput
     case 'system':
       return { event: 'manual', triggeredAt, state: null, appId: null }
     default:

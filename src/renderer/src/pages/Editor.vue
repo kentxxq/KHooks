@@ -84,7 +84,7 @@ const libraryGroups = [
   { label: '触发器', types: ['manual', 'interval', 'fileWatch', 'system'] },
   { label: '输入与输出', types: ['input', 'output'] },
   { label: '逻辑', types: ['condition', 'parallel', 'collect', 'vote', 'delay', 'data', 'extract', 'valueChange'] },
-  { label: '操作', types: ['httpPoll', 'http', 'notification', 'fileRead', 'fileWrite', 'llm'] }
+  { label: '操作', types: ['httpPoll', 'http', 'notification', 'fileRead', 'fileWrite', 'fileCopy', 'llm'] }
 ] as const
 const nodeUses: Partial<Record<FlowNode['type'], string>> = {
   manual: '点击「手动运行」时执行流程。',
@@ -131,7 +131,19 @@ onBeforeRouteLeave(canNavigate)
 onBeforeRouteUpdate(canNavigate)
 
 function handleKeydown(event: KeyboardEvent): void {
-  if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== 's') return
+  if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return
+  const key = event.key.toLowerCase()
+  if (key === 'a') {
+    const flow = draft.value
+    const target = event.target
+    if (!flow || event.defaultPrevented) return
+    if (target instanceof Element && target.closest('input, textarea, [role="dialog"], [role="alertdialog"]')) return
+    if (target instanceof HTMLElement && target.isContentEditable) return
+    event.preventDefault()
+    if (!event.repeat) updateSelection({ nodes: flow.nodes.map(({ id }) => id), edges: [] })
+    return
+  }
+  if (key !== 's') return
   event.preventDefault()
   if (!draft.value || locked.value || event.repeat) return
   if (dirty.value) void perform('save')

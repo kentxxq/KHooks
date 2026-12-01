@@ -15,6 +15,7 @@ import {
   type FlowNode
 } from '../shared/workflow'
 import { fetchData, runLlm, type AiOptions, type Fetch } from './network'
+import { copyLocalPath } from './file-copy'
 
 type Action = Exclude<
   FlowNode,
@@ -33,6 +34,12 @@ type Action = Exclude<
   }
 >
 type Outputs = Record<string, unknown>
+
+function localPath(template: string, outputs: Outputs): string {
+  const path = renderTemplate(template.trim(), outputs)
+  if (!isAbsolute(path) || /^\\\\[?.]\\/.test(path)) throw new Error('文件路径无效')
+  return normalize(path)
+}
 
 function convert(value: unknown, mode: 'keep' | 'text' | 'number' | 'boolean'): unknown {
   switch (mode) {
@@ -186,9 +193,7 @@ export async function executeAction(
     case 'fileWrite': {
       const details: NonNullable<RunStep['details']> = { format: node.format }
       trace.details = details
-      const rawPath = renderTemplate(node.path.trim(), outputs)
-      if (!isAbsolute(rawPath) || /^\\\\[?.]\\/.test(rawPath)) throw new Error('文件路径无效')
-      const path = normalize(rawPath)
+      const path = localPath(node.path, outputs)
       details.path = path
       if (node.type === 'fileRead') {
         const content = await readLocalFile(path, signal)
@@ -205,6 +210,12 @@ export async function executeAction(
         throw new Error('无法写入文件')
       }
       return { path, bytes: Buffer.byteLength(value) }
+    }
+    case 'fileCopy': {
+      const source = localPath(node.source, outputs)
+      const destination = localPath(node.destination, outputs)
+      trace.details = { source, destination }
+      return copyLocalPath(source, destination, node, signal)
     }
     case 'llm': {
       const details: NonNullable<RunStep['details']> = { format: node.format }

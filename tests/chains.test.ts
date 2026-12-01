@@ -47,7 +47,7 @@ describe('触发器与节点的组合链路', () => {
         target: 'directory',
         events: ['changed']
       },
-      { id: 'read', type: 'fileRead', x: 230, y: 0, path: '@{watch.path}', format: 'text' },
+      { id: 'read', type: 'fileRead', x: 230, y: 0, path: '@{watch.changes.0.path}', format: 'text' },
       {
         id: 'send',
         type: 'http',
@@ -73,7 +73,10 @@ describe('触发器与节点的组合链路', () => {
       status: 'success',
       edges: ['a', 'b'],
       steps: [
-        { nodeId: 'watch', output: { event: 'changed', path: file, isDirectory: false } },
+        {
+          nodeId: 'watch',
+          output: { watchPath: dir, changes: [{ event: 'changed', path: file, isDirectory: false }] }
+        },
         { nodeId: 'read', output: { path: file } },
         { nodeId: 'send', output: { status: 204 } }
       ]

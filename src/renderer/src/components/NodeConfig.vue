@@ -240,6 +240,17 @@ async function pickPath(): Promise<void> {
   }
 }
 
+async function pickCopyPath(field: 'source' | 'destination', target: 'file' | 'directory' | 'write'): Promise<void> {
+  const id = props.node.id
+  try {
+    const path = await desktop.pickPath(target)
+    if (path !== undefined && props.node.id === id && props.node.type === 'fileCopy')
+      change(props.node, { [field]: path })
+  } catch (cause) {
+    toast.add({ title: errorMessage(cause), color: 'error' })
+  }
+}
+
 function setDataMode(mode: 'json' | 'mapping'): void {
   const node = props.node
   if (node.type !== 'data') return
@@ -763,7 +774,14 @@ function newOutputKey(fields: Record<string, string>): string {
         :model-value="node.target"
         :items="watchTargetOptions"
         :disabled="readonly"
-        @update:model-value="change(node, { target: $event as typeof node.target, path: '' })"
+        @update:model-value="change(node, { target: $event as typeof node.target, path: '', recursive: false })"
+      />
+      <UCheckbox
+        v-if="node.target === 'directory'"
+        label="递归监听"
+        :model-value="node.recursive ?? false"
+        :disabled="readonly"
+        @update:model-value="change(node, { recursive: Boolean($event) })"
       />
     </template>
     <template v-if="node.type === 'fileWatch' || node.type === 'fileRead' || node.type === 'fileWrite'">
@@ -801,6 +819,44 @@ function newOutputKey(fields: Record<string, string>): string {
           :model-value="node.events.includes(event)"
           :disabled="readonly"
           @update:model-value="selectFileEvent(event, Boolean($event))"
+        />
+      </div>
+    </template>
+    <template v-if="node.type === 'fileCopy'">
+      <template v-for="field in ['source', 'destination'] as const" :key="field">
+        <label :for="`copy-${field}`">{{ field === 'source' ? '源路径' : '目标路径' }}</label>
+        <VariableInput
+          :id="`copy-${field}`"
+          :label="field === 'source' ? '源路径' : '目标路径'"
+          :model-value="node[field]"
+          :maxlength="4096"
+          :fields="variableFields"
+          :readonly="readonly"
+          @update:model-value="change(node, { [field]: $event })"
+        />
+        <div v-if="!readonly" class="actions">
+          <UButton
+            variant="outline"
+            color="neutral"
+            @click="pickCopyPath(field, field === 'source' ? 'file' : 'write')"
+          >
+            选择文件
+          </UButton>
+          <UButton variant="outline" color="neutral" @click="pickCopyPath(field, 'directory')">选择目录</UButton>
+        </div>
+      </template>
+      <div class="check-list">
+        <UCheckbox
+          label="覆盖"
+          :model-value="node.overwrite || node.mirror"
+          :disabled="readonly || node.mirror"
+          @update:model-value="change(node, { overwrite: Boolean($event) })"
+        />
+        <UCheckbox
+          label="完整镜像（删除目标多余项）"
+          :model-value="node.mirror"
+          :disabled="readonly"
+          @update:model-value="change(node, { mirror: Boolean($event) })"
         />
       </div>
     </template>

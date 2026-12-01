@@ -118,7 +118,7 @@ extract 提取数据，需要 value（JSON 值或 @{节点ID.字段}）、mode�
 collect 汇总并行遍历结果，需位于 parallel 下游，需要 value（每项汇总表达式，如 @{节点ID.字段}），输出 values（成功结果列表）和 results（全部结果明细）。
 vote 计票，在 parallel 下游汇聚时需填写 value（如 @{节点ID.字段}，items 填 "[]"、field 填 ""）；独立使用时填写 items 和可选 field，输出 winner、winnerVotes、votes、results。
 valueChange 比较上游 JSON 值，需要 value（JSON 字符串或 @{节点ID.字段}），输出 value、previous、changed。首次成功检测的 changed 为 false。
-fileWatch 需要 path（绝对路径，如 C:/fake_info）、target（file/directory）、events（added/changed/removed 数组），输出 event、path、isDirectory、triggeredAt。
+fileWatch 需要 path（绝对路径，如 C:/fake_info）、target（file/directory）、events（added/changed/removed 数组）；目录可选 recursive（布尔，默认 false）。输出 watchPath、detectedAt 和 changes 数组；每项有 event、path、relativePath、name、isDirectory、size、modifiedAt。
 httpPoll 是处理节点，需要 url、headers（{name,value} 数组）、jsonPath（可为空），输出 previous、value、status、triggeredAt、changed。
 system 需要 events（playing/stopped/offline/online/screenOff/screenOn 数组），输出 event、state、appId（媒体事件）、triggeredAt。
 condition 需要 field（节点ID.字段，例如 change.changed）、operator（eq/ne/gt/gte/lt/lte/exists/contains/startsWith/endsWith）、value（比较值写成字符串）。组合条件另加 group {match:"all" 或 "any",rules:[{field,operator,value}]}。输出 matched。只有 IP 变化时才执行动作的编排为 interval → call → valueChange（value 为 @{check.winnerIp}）→ condition（field 引用 valueChange 的 changed，operator 为 eq，value 为 "true"）→ 从 yes 出口连接动作。每次查询都执行动作时，用 call 的成功出口直接连接动作。HTTP 数据变化可用 interval → httpPoll → condition。
@@ -127,6 +127,7 @@ delay 需要 seconds（1 到 86400），等待后输出 seconds。
 data 需要 value（有效的 JSON 字符串，字符串值可引用 @{节点ID.字段}）；可选 mapping（{key,value,convert} 数组，value 为字符串模板，convert 为 keep/text/number/boolean），输出 value。
 notification 需要 title 和 body（字符串，可引用 @{节点ID.字段}，title 不可为空），输出 sent。
 fileRead、fileWrite 需要 path（绝对路径或 @{节点ID.字段}）、format（text/json）；fileWrite 另需 content（文本模板或含模板的 JSON 字符串）。fileRead 输出 path、content，fileWrite 输出 path、bytes。
+fileCopy（复制文件或文件夹）需要 source、destination（绝对路径或 @{节点ID.字段}）、overwrite、mirror（布尔，默认 false）。复制目录内容到目标目录；mirror 仅用于目录，自动覆盖并删除目标独有项。输出 source、destination、isDirectory。同步到多个独立目录时，从 fileWatch 分出多个 fileCopy，source 引用 watchPath。
 llm 需要 system（可为空）、prompt、format（text/json）；提示支持字段引用，输出 value。
 处理节点可选 retry {count,seconds}（额外重试 1 到 3 次，固定间隔秒数）。
 连线 {id,from,to,port}，普通出口用 next，条件出口用 yes 或 no，处理节点失败出口用 error，下游可引用 节点ID.error.message、节点ID.error.attempts，HTTP 状态失败还会输出 节点ID.error.status。每个出口可以连接多个下游节点。每个触发器都是独立起点，触发时只执行该起点的路径。输入节点与触发器互斥。没有显式入口时，使用唯一的无入边动作作为起点。不同起点的路径可以汇合，同一起点到任意节点最多有一条路径。各显式入口需连接后续节点，且所有处理节点须可从入口到达。禁止环路，下游只能引用所有到达路径均具备的上游字段。没有其他属性。`
