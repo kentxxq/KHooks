@@ -3,7 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { useToast } from '@nuxt/ui/composables/useToast'
 import type { Run, RunStep } from '../../../shared/ipc'
 import { nodeLabel, nodeNames, outputFields, type FlowNode } from '../../../shared/workflow'
-import { dateTime, runLabels } from '../model'
+import { dateTime, formatDuration, runLabels } from '../model'
 import { nodeIcons, nodeTones } from '../node-icons'
 import RunCallDetails from './RunCallDetails.vue'
 import RunIterationDetails from './RunIterationDetails.vue'
@@ -77,12 +77,7 @@ function stepIcon(step: RunStep): string {
 }
 
 function stepDuration(step: RunStep): string {
-  if (!step.startedAt || !step.finishedAt) return '—'
-  const ms = Math.max(0, new Date(step.finishedAt).getTime() - new Date(step.startedAt).getTime())
-  if (ms < 1000) return `${ms}ms`
-  const sec = ms / 1000
-  if (sec < 60) return `${sec.toFixed(sec < 10 ? 2 : 1)}s`
-  return `${Math.floor(sec / 60)}m ${Math.round(sec % 60)}s`
+  return formatDuration(step.startedAt, step.finishedAt)
 }
 
 function stepData(step: RunStep): unknown {
@@ -338,14 +333,6 @@ async function copyText(text: string, label = '内容'): Promise<void> {
 </template>
 
 <style scoped>
-.tabular {
-  font-variant-numeric: tabular-nums;
-}
-.truncate {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 .status-inline {
   gap: 4px;
   padding: 2px 8px;

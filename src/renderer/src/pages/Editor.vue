@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, useTemplateRef, watch } from 'vue'
-import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
+import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute } from 'vue-router'
 import { useToast } from '@nuxt/ui/composables/useToast'
 import type { Connection, XYPosition } from '@xyflow/vue'
 import {
@@ -10,44 +10,42 @@ import {
   inputOf,
   isEntry,
   isTrigger,
-  nodeNames,
   validateConnections,
-  validateWorkflow,
   workflowSchema,
   type FlowEdge,
   type FlowNode,
   type Workflow
 } from '../../../shared/workflow'
-import { builtinWorkflow, builtinWorkflows } from '../../../shared/builtin-workflows'
+import { builtinWorkflow } from '../../../shared/builtin-workflows'
 import {
   copy,
   desktop,
   errorMessage,
+  findWorkflow,
   nodeDragKey,
   nodeDragType,
   useDesktop,
-  type LibraryNode,
-  type SubWorkflowEntry
+  type LibraryNode
 } from '../model'
-import { nodeIcons, nodeTones } from '../node-icons'
+import CopyWorkflowDialog from '../components/CopyWorkflowDialog.vue'
+import EditorInspector from '../components/EditorInspector.vue'
+import EditorLibrary from '../components/EditorLibrary.vue'
 import FlowCanvas from '../components/FlowCanvas.vue'
-import NodeConfig from '../components/NodeConfig.vue'
 import RunEntryDialog from '../components/RunEntryDialog.vue'
 import RunResultPanel from '../components/RunResultPanel.vue'
 
 const route = useRoute()
-const router = useRouter()
 const store = useDesktop()
 const toast = useToast()
 const builtin = computed(() => builtinWorkflow(String(route.params.id)))
-const saved = computed(() => builtin.value ?? store.data?.workflows.find((flow) => flow.id === route.params.id))
+const saved = computed(() => findWorkflow(String(route.params.id), store.data?.workflows))
 const draft = ref<Workflow>()
 const flowCanvas = useTemplateRef<InstanceType<typeof FlowCanvas>>('flowCanvas')
 const selection = ref<{ nodes: string[]; edges: string[] }>({ nodes: [], edges: [] })
 const previewType = ref<FlowNode['type']>()
 const draggedNode = ref<LibraryNode>()
-const pending = ref<'save' | 'enable' | 'disable' | 'run' | 'reload' | 'revise' | 'copy'>()
-const copyName = ref<string>()
+const pending = ref<'save' | 'enable' | 'disable' | 'run' | 'reload' | 'revise'>()
+const copySource = ref<Workflow>()
 const aiOpen = ref(false)
 const aiPrompt = ref('')
 const aiReady = computed(() => {
@@ -80,19 +78,6 @@ const runSelected = ref('')
 const activeRun = computed(() =>
   activeRunTaskId.value ? store.data?.runs.find((item) => item.taskId === activeRunTaskId.value) : undefined
 )
-const libraryGroups = [
-  { label: '触发器', types: ['manual', 'interval', 'fileWatch', 'system'] },
-  { label: '输入与输出', types: ['input', 'output'] },
-  { label: '逻辑', types: ['condition', 'parallel', 'collect', 'vote', 'delay', 'data', 'extract', 'valueChange'] },
-  { label: '操作', types: ['httpPoll', 'http', 'notification', 'fileRead', 'fileWrite', 'fileCopy', 'llm'] }
-] as const
-const nodeUses: Partial<Record<FlowNode['type'], string>> = {
-  manual: '点击「手动运行」时执行流程。',
-  condition: '比较上游字段的值，根据结果走「是」或「否」分支。',
-  delay: '等待设定的秒数，再执行下一个节点。',
-  data: '设置一个 JSON 值，供下游节点引用。',
-  notification: '在 Windows 上显示一条系统通知。'
-}
 
 watch(
   saved,
@@ -254,31 +239,7 @@ function changeNode(updated: FlowNode): void {
 }
 
 function requestCopyBuiltin(): void {
-  if (!builtin.value || busy.value) return
-  const suffix = ' 副本'
-  copyName.value = builtin.value.name.slice(0, 100 - suffix.length).trimEnd() + suffix
-}
-
-function closeCopyDialog(): void {
-  if (!busy.value) copyName.value = undefined
-}
-
-async function confirmCopyBuiltin(): Promise<void> {
-  const source = builtin.value
-  const name = copyName.value?.trim()
-  if (!source || !name || busy.value) return
-  pending.value = 'copy'
-  try {
-    const flow = { ...copy(source), id: crypto.randomUUID(), name, enabled: false }
-    await desktop.save(flow)
-    copyName.value = undefined
-    await store.refresh()
-    await router.push({ name: 'editor', params: { id: flow.id } })
-  } catch (cause) {
-    toast.add({ title: errorMessage(cause), color: 'error' })
-  } finally {
-    pending.value = undefined
-  }
+  if (builtin.value && !busy.value) copySource.value = builtin.value
 }
 
 function removeSelection({ nodes, edges } = selection.value): void {
@@ -418,7 +379,6 @@ async function reviseWorkflow(): Promise<void> {
 }
 
 const busyPolicyOptions = Object.entries(busyPolicies).map(([value, label]) => ({ value, label }))
-const nodeSearch = ref('')
 const moreOpen = ref(false)
 const inspectorDismissed = ref(false)
 const confirmDialog = ref<{
@@ -431,34 +391,6 @@ const hasInspectorTarget = computed(() =>
   Boolean(preview.value || node.value || selection.value.nodes.length > 1 || selection.value.edges.length)
 )
 const showInspector = computed(() => !runPanelOpen.value && !inspectorDismissed.value && hasInspectorTarget.value)
-const filteredLibraryGroups = computed(() => {
-  const q = nodeSearch.value.trim().toLowerCase()
-  const groups = libraryGroups
-  if (!q) return groups
-  return groups
-    .map((group) => ({
-      ...group,
-      types: group.types.filter((t) => nodeNames[t].toLowerCase().includes(q) || t.toLowerCase().includes(q))
-    }))
-    .filter((group) => group.types.length > 0)
-})
-const subWorkflows = computed<SubWorkflowEntry[]>(() => {
-  const candidates = [...builtinWorkflows, ...(store.data?.workflows ?? [])]
-  const calls: SubWorkflowEntry[] = candidates.flatMap((flow) => {
-    const input = inputOf(flow)
-    if (flow.id === draft.value?.id || validateWorkflow(flow)) return []
-    return [
-      {
-        id: flow.id,
-        name: flow.name,
-        args: Object.fromEntries((input?.fields ?? []).map(({ key }) => [key, 'null']))
-      }
-    ]
-  })
-  const q = nodeSearch.value.trim().toLowerCase()
-  if (!q) return calls
-  return calls.filter((item) => item.name.toLowerCase().includes(q) || nodeNames.call.toLowerCase().includes(q))
-})
 
 watch([() => selection.value.nodes.join(','), () => selection.value.edges.join(','), previewType], () => {
   if (hasInspectorTarget.value) {
@@ -510,66 +442,16 @@ async function arrangeCanvas(): Promise<void> {
   <main v-if="draft" class="editor">
     <div class="editor-stage">
       <!-- 左侧固定节点面板 -->
-      <aside v-if="!builtin" class="library">
-        <div class="library-search">
-          <UInput v-model="nodeSearch" size="sm" icon="i-lucide-search" placeholder="搜索节点..." class="full-width" />
-        </div>
-        <div class="library-scroll">
-          <div v-for="group in filteredLibraryGroups" :key="group.label" class="library-group">
-            <h3>{{ group.label }}</h3>
-            <div
-              v-for="kind in group.types"
-              :key="kind"
-              class="library-item"
-              :class="{ chosen: previewType === kind }"
-              :data-tone="nodeTones[kind]"
-            >
-              <button
-                type="button"
-                class="library-preview"
-                :draggable="canAdd(kind)"
-                :aria-pressed="previewType === kind"
-                @click="inspect(kind)"
-                @dragstart="startDrag($event, kind)"
-                @dragend="draggedNode = undefined"
-              >
-                <span class="node-icon"><UIcon :name="nodeIcons[kind]" mode="svg" /></span>{{ nodeNames[kind] }}
-              </button>
-              <UButton
-                class="library-add"
-                color="neutral"
-                variant="ghost"
-                size="xs"
-                icon="i-lucide-plus"
-                :aria-label="'添加' + nodeNames[kind]"
-                :disabled="!canAdd(kind)"
-                @click="addNode(kind)"
-              />
-            </div>
-          </div>
-          <div v-if="subWorkflows.length" class="library-group">
-            <h3>子工作流</h3>
-            <div v-for="item in subWorkflows" :key="item.id" class="library-item" :data-tone="nodeTones.call">
-              <button
-                type="button"
-                class="library-preview library-component"
-                :disabled="!canAdd('call')"
-                :draggable="canAdd('call')"
-                :aria-label="'添加子工作流 ' + item.name"
-                @click="addNode(item)"
-                @dragstart="startDrag($event, item)"
-                @dragend="draggedNode = undefined"
-              >
-                <span class="node-icon"><UIcon :name="nodeIcons.call" mode="svg" /></span>
-                <span class="node-titles">
-                  <span :title="item.name">{{ item.name }}</span>
-                </span>
-                <UIcon name="i-lucide-plus" class="library-plus ml-auto shrink-0" />
-              </button>
-            </div>
-          </div>
-        </div>
-      </aside>
+      <EditorLibrary
+        v-if="!builtin"
+        :draft-id="draft.id"
+        :preview-type="previewType"
+        :can-add="canAdd"
+        @inspect="inspect"
+        @add="addNode"
+        @drag-start="startDrag"
+        @drag-end="draggedNode = undefined"
+      />
 
       <!-- 画布主舞台 -->
       <section class="canvas-panel">
@@ -750,94 +632,21 @@ async function arrangeCanvas(): Promise<void> {
         show-status
         @close="closeRunPanel"
       />
-      <aside v-else-if="showInspector" class="inspector">
-        <div class="panel-title">
-          <UIcon name="i-lucide-sliders-horizontal" />
-          <span>节点配置</span>
-          <UButton
-            class="ml-auto"
-            color="neutral"
-            variant="ghost"
-            size="xs"
-            icon="i-lucide-x"
-            aria-label="关闭配置面板"
-            @click="closeInspector"
-          />
-        </div>
-        <div class="inspector-scroll">
-          <div v-if="preview" class="inspector-content">
-            <div class="section-row">
-              <h2>
-                <span class="node-icon" :data-tone="nodeTones[preview.type]"
-                  ><UIcon :name="nodeIcons[preview.type]" mode="svg" /></span
-                >{{ nodeNames[preview.type] }}
-              </h2>
-              <span class="muted">预览</span>
-              <UButton
-                color="neutral"
-                variant="ghost"
-                size="xs"
-                icon="i-lucide-plus"
-                :aria-label="'添加' + nodeNames[preview.type]"
-                :disabled="!canAdd(preview.type)"
-                @click="addNode(preview.type)"
-                >添加</UButton
-              >
-            </div>
-            <p v-if="nodeUses[preview.type]" class="node-use">{{ nodeUses[preview.type] }}</p>
-            <NodeConfig :key="preview.type" :node="preview" :graph="draft" readonly />
-          </div>
-          <div v-else-if="node" class="inspector-content">
-            <div class="section-row">
-              <h2>
-                <span class="node-icon" :data-tone="nodeTones[node.type]"
-                  ><UIcon :name="nodeIcons[node.type]" mode="svg" /></span
-                >{{ node.type === 'call' && node.name ? node.name : nodeNames[node.type] }}
-              </h2>
-              <UButton
-                v-if="!builtin"
-                color="neutral"
-                variant="ghost"
-                icon="i-lucide-trash-2"
-                aria-label="删除节点"
-                :disabled="busy"
-                @click="removeSelection()"
-              />
-            </div>
-            <div v-if="!builtin || node.name" class="fields node-name-field">
-              <label for="node-name">节点名称</label>
-              <span v-if="builtin" id="node-name">{{ node.name }}</span>
-              <UInput
-                v-else
-                id="node-name"
-                :model-value="node.name ?? ''"
-                :maxlength="100"
-                :disabled="busy"
-                class="full-width"
-                @update:model-value="changeNode({ ...node, name: String($event) || undefined })"
-              />
-            </div>
-            <NodeConfig :key="node.id" :node="node" :graph="draft" :readonly="locked" @change="changeNode" />
-          </div>
-          <div v-else-if="selection.nodes.length > 1" class="inspector-content">
-            <h2>已选中 {{ selection.nodes.length }} 个节点</h2>
-          </div>
-          <div v-else-if="selection.edges.length" class="inspector-content">
-            <div class="section-row">
-              <h2>{{ selection.edges.length === 1 ? '连线' : '已选中 ' + selection.edges.length + ' 条连线' }}</h2>
-              <UButton
-                v-if="!builtin"
-                color="neutral"
-                variant="ghost"
-                icon="i-lucide-trash-2"
-                aria-label="删除连线"
-                :disabled="busy"
-                @click="removeSelection()"
-              />
-            </div>
-          </div>
-        </div>
-      </aside>
+      <EditorInspector
+        v-else-if="showInspector"
+        :draft="draft"
+        :preview="preview"
+        :node="node"
+        :selection="selection"
+        :builtin="Boolean(builtin)"
+        :busy="busy"
+        :locked="locked"
+        :can-add="canAdd"
+        @close="closeInspector"
+        @add="addNode"
+        @change-node="changeNode"
+        @remove-selection="removeSelection()"
+      />
     </div>
     <RunEntryDialog :graph="runChoice?.flow" @select="runFrom" @close="runChoice = undefined" />
     <UModal v-model:open="inputDialog" title="运行参数">
@@ -881,37 +690,7 @@ async function arrangeCanvas(): Promise<void> {
         >
       </template>
     </UModal>
-    <UModal
-      :open="copyName !== undefined"
-      title="复制并编辑"
-      :close="!busy"
-      :dismissible="!busy"
-      @update:open="!$event && closeCopyDialog()"
-    >
-      <template #body>
-        <form id="copy-builtin-form" class="fields" @submit.prevent="confirmCopyBuiltin">
-          <label for="copy-builtin-name">新流程名称</label>
-          <UInput
-            id="copy-builtin-name"
-            v-model="copyName"
-            :maxlength="100"
-            :disabled="busy"
-            autofocus
-            class="full-width"
-          />
-        </form>
-      </template>
-      <template #footer>
-        <UButton color="neutral" variant="outline" :disabled="busy" @click="closeCopyDialog">取消</UButton>
-        <UButton
-          type="submit"
-          form="copy-builtin-form"
-          :disabled="busy || !copyName?.trim()"
-          :loading="pending === 'copy'"
-          >复制</UButton
-        >
-      </template>
-    </UModal>
+    <CopyWorkflowDialog :source="copySource" title="复制并编辑" :disabled="busy" @close="copySource = undefined" />
     <UModal
       :open="Boolean(confirmDialog)"
       :title="confirmDialog?.title"

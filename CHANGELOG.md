@@ -1,5 +1,12 @@
 ## 变更日志
 
+### v0.12.1 (2026-12-01)
+
+- 拆分主进程工作流运行器（`runner.ts`）与自动更新状态机（`updater.ts`），使 `engine.ts` 与主进程入口职责更清晰，与整体架构对齐。
+- 拆分节点配置表单（`NodeConfig` 按节点类别分为流程编排、逻辑数据与外部动作三组）及编辑器左右面板（`EditorLibrary`、`EditorInspector`），并抽取公共的「复制流程」弹窗组件。
+- 统一渲染层耗时格式化、触发来源文案与工作流查找逻辑，统一 AI 响应读取上限（256 KiB）与解包实现，消除 `validateWorkflow` 内部的重复图拓扑分析。
+- 清理历史遗留的 `workflowReference` 过渡封装、不可达分支、未引用的 CSS 样式及过时防御判断。
+
 ### v0.12.0 (2026-12-01)
 
 - **破坏性变更**：文件监听节点输出调整为批次格式 `watchPath`、`detectedAt` 与 `changes` 数组（每项包含 `event`、`path`、`relativePath`、`name`、`isDirectory`、`size`、`modifiedAt`），替代原有的扁平字段；手动运行返回监听路径与空变化数组，「并行遍历」支持直接推导 `changes` 项字段。

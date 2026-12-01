@@ -13,18 +13,18 @@ import {
   shell,
   Tray
 } from 'electron'
-import { autoUpdater } from 'electron-updater'
 import { mkdirSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { z } from 'zod'
 import { Engine } from './engine'
 import { generateGraph, testAiService, type Fetch } from './network'
 import { Storage } from './storage'
+import { AppUpdater } from './updater'
 import { WindowsEvents } from './windows-events'
 import { parseRunnableGraph, Workflows } from './workflows'
 import { startWorkflowCli } from './workflow-cli'
 import { graphSchema, parseHttpUrl, zodMessage } from '../shared/workflow'
-import type { Desktop, Invocation, Settings, Theme, Update } from '../shared/ipc'
+import type { Desktop, Invocation, Settings, Theme } from '../shared/ipc'
 import {
   appUserModelId,
   developmentAppUserModelId,
@@ -72,14 +72,15 @@ let tray: Tray | undefined
 let quitting = false
 let draining = false
 let workflowCli: Promise<(() => Promise<void>) | undefined> | undefined
-let update: Update = { state: app.isPackaged ? 'idle' : 'disabled' }
-const updateCheckIntervalMs = 60 * 60 * 1000
-let updateTimer: ReturnType<typeof setInterval> | undefined
-let updateProgressNotifiedAt = 0
-let notifiedUpdateVersion: string | undefined
-let pendingInstall = false
-let backgroundUpdate = false
 const store = new Storage(join(app.getPath('userData'), 'khooks.json'), notify, console.error)
+const updater = new AppUpdater({
+  packaged: app.isPackaged,
+  iconPath,
+  isAutoCheckEnabled: () => store.state.autoCheckUpdate,
+  isDraining: () => draining,
+  onChange: notify,
+  onOpenSettings: () => openWindow('/settings')
+})
 const fetcher: Fetch = (url, init) => net.fetch(String(url), init)
 function getAiOptions() {
   const { url, model, encryptedKey } = store.state.ai
@@ -158,11 +159,6 @@ function prepareWindowsNotifications(): void {
   Notification.isSupported()
 }
 
-function setUpdate(value: Update): void {
-  update = value
-  notify()
-}
-
 function getSettings(): Settings {
   const ai = store.state.ai
   return {
@@ -236,127 +232,13 @@ function createWindow(show: boolean, routePath?: string): void {
 async function quit(): Promise<void> {
   if (draining) return
   draining = true
-  if (updateTimer) {
-    clearInterval(updateTimer)
-    updateTimer = undefined
-  }
+  updater.stop()
   await (await workflowCli)?.().catch(console.error)
   engine.shutdown()
   await engine.drain()
   quitting = true
   tray?.destroy()
   app.quit()
-}
-
-function installUpdate(version?: string): void {
-  pendingInstall = false
-  setUpdate({ state: 'installing', version })
-  // 关闭静默参数，使用 oneClick 原生安装进度条窗口并自动重启新版，避免退出后长时间无画面。
-  autoUpdater.quitAndInstall(false, true)
-}
-
-function notifyUpdateDownloaded(version: string): void {
-  if (notifiedUpdateVersion === version || !Notification.isSupported()) return
-  notifiedUpdateVersion = version
-  const notification = new Notification({
-    title: `发现新版本 v${version}`,
-    body: '更新已下载完成，点击前往设置页立即更新',
-    icon: iconPath
-  })
-  notification.on('click', () => openWindow('/settings'))
-  notification.show()
-}
-
-function reportUpdateError(cause: Error & { code?: string }): void {
-  pendingInstall = false
-  if (backgroundUpdate) {
-    backgroundUpdate = false
-    console.error('后台检查或预下载更新失败', cause)
-    if (update.state !== 'downloaded') setUpdate({ state: 'idle' })
-    return
-  }
-  if (
-    cause.code === 'ERR_UPDATER_NO_PUBLISHED_VERSIONS' ||
-    (cause.code === 'ERR_XML_MISSED_ELEMENT' && cause.message === 'No published versions on GitHub')
-  ) {
-    setUpdate({ state: 'unpublished' })
-  } else {
-    const messages: Partial<Record<Update['state'], string>> = {
-      checking: '无法检查更新，请检查网络后重试',
-      downloading: '无法下载更新，请检查网络后重试',
-      installing: '无法启动更新安装程序'
-    }
-    const error =
-      cause.code === 'ERR_UPDATER_CHANNEL_FILE_NOT_FOUND'
-        ? '正式版本缺少更新文件'
-        : (messages[update.state] ?? '更新失败')
-    setUpdate({ state: 'error', error })
-  }
-}
-
-function runBackgroundUpdateCheck(): void {
-  if (!app.isPackaged || !store.state.autoCheckUpdate || draining) return
-  if (
-    update.state === 'checking' ||
-    update.state === 'downloading' ||
-    update.state === 'downloaded' ||
-    update.state === 'installing'
-  ) {
-    return
-  }
-  backgroundUpdate = true
-  autoUpdater.autoDownload = true
-  void autoUpdater.checkForUpdates().catch(() => {})
-}
-
-function syncUpdateSchedule(checkNow = false): void {
-  if (!app.isPackaged) return
-  if (updateTimer) {
-    clearInterval(updateTimer)
-    updateTimer = undefined
-  }
-  autoUpdater.autoDownload = store.state.autoCheckUpdate
-  if (!store.state.autoCheckUpdate) return
-  updateTimer = setInterval(runBackgroundUpdateCheck, updateCheckIntervalMs)
-  if (checkNow) runBackgroundUpdateCheck()
-}
-
-function configureUpdater(): void {
-  if (!app.isPackaged) return
-  autoUpdater.autoDownload = store.state.autoCheckUpdate
-  autoUpdater.autoInstallOnAppQuit = false
-  autoUpdater.autoRunAppAfterInstall = true
-  autoUpdater.allowPrerelease = false
-  autoUpdater.on('checking-for-update', () => setUpdate({ state: 'checking' }))
-  autoUpdater.on('update-available', (info) => {
-    updateProgressNotifiedAt = 0
-    if (autoUpdater.autoDownload) {
-      setUpdate({ state: 'downloading', version: info.version, percent: 0 })
-    } else {
-      setUpdate({ state: 'available', version: info.version })
-    }
-  })
-  autoUpdater.on('update-not-available', () => {
-    backgroundUpdate = false
-    setUpdate({ state: 'current' })
-  })
-  autoUpdater.on('download-progress', (progress) => {
-    const now = Date.now()
-    if (progress.percent < 100 && now - updateProgressNotifiedAt < 250) return
-    updateProgressNotifiedAt = now
-    setUpdate({ ...update, state: 'downloading', percent: progress.percent })
-  })
-  autoUpdater.on('update-downloaded', (info) => {
-    backgroundUpdate = false
-    setUpdate({ state: 'downloaded', version: info.version, percent: 100 })
-    if (pendingInstall && !draining) {
-      installUpdate(info.version)
-      return
-    }
-    notifyUpdateDownloaded(info.version)
-  })
-  autoUpdater.on('error', reportUpdateError)
-  syncUpdateSchedule(true)
 }
 
 function registerIpc(): void {
@@ -381,7 +263,7 @@ function registerIpc(): void {
     workflows: store.state.workflows,
     runs: store.state.runs,
     settings: getSettings(),
-    update,
+    update: updater.state,
     version: app.getVersion()
   }))
   bind('save', (flow) => workflows.save(flow))
@@ -446,7 +328,7 @@ function registerIpc(): void {
     await store.change((state) => {
       state.autoCheckUpdate = enabled
     })
-    syncUpdateSchedule(enabled)
+    updater.syncSchedule(enabled)
     notify()
   })
   bind('testAi', async (input) => {
@@ -469,42 +351,7 @@ function registerIpc(): void {
     const graph = await generateGraph(getAiOptions(), aiPrompt.parse(value), fetcher, input.data)
     return parseRunnableGraph(graph)
   })
-  bind('update', async (action) => {
-    if (!app.isPackaged || update.state === 'installing') return update
-    switch (action) {
-      case 'check':
-        if (update.state === 'downloaded' || update.state === 'downloading') return update
-        backgroundUpdate = false
-        autoUpdater.autoDownload = store.state.autoCheckUpdate
-        await autoUpdater.checkForUpdates().catch(() => {})
-        break
-      case 'apply': {
-        if (update.state === 'downloaded') {
-          installUpdate(update.version)
-          return update
-        }
-        if (update.state === 'downloading') {
-          backgroundUpdate = false
-          pendingInstall = true
-          return update
-        }
-        if (update.state !== 'available') return update
-        const version = update.version
-        backgroundUpdate = false
-        pendingInstall = true
-        updateProgressNotifiedAt = 0
-        setUpdate({ ...update, state: 'downloading', percent: 0 })
-        const files = await autoUpdater.downloadUpdate().catch(() => undefined)
-        if (!files?.length || draining) {
-          pendingInstall = false
-          return update
-        }
-        if (pendingInstall) installUpdate(version)
-        break
-      }
-    }
-    return update
-  })
+  bind('update', (action) => updater.handleAction(action))
   bind('openExternal', async (target) => {
     const key = z.enum(['releases', 'changelog']).parse(target)
     await shell.openExternal(releaseLinks[key])
@@ -558,7 +405,7 @@ if (!app.requestSingleInstanceLock()) {
         console.error('无法启动工作流 CLI', cause)
         return undefined
       })
-      configureUpdater()
+      updater.configure()
     })
     .catch(() => {
       dialog.showErrorBox(appTitle, '无法打开本地数据或启动应用。')

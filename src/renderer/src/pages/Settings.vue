@@ -137,10 +137,6 @@ async function save(clearKey = false): Promise<void> {
 
 async function testAi(): Promise<void> {
   if (saving.value || testingAi.value || !validateAiUrl()) return
-  if (typeof desktop.testAi !== 'function') {
-    toast.add({ title: '请重启应用后再测试连接', color: 'error' })
-    return
-  }
   testingAi.value = true
   try {
     await desktop.testAi({ aiUrl: aiUrl.value, aiModel: aiModel.value, aiKey: aiKey.value || undefined })

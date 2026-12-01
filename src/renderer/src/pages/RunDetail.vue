@@ -1,16 +1,14 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { useRoute } from 'vue-router'
-import type { RunSource } from '../../../shared/ipc'
 import { nodeLabel } from '../../../shared/workflow'
 import FlowCanvas from '../components/FlowCanvas.vue'
 import RunResultPanel from '../components/RunResultPanel.vue'
-import { dateTime, runLabels, useDesktop } from '../model'
+import { dateTime, runLabels, sourceLabels, useDesktop } from '../model'
 
 const route = useRoute()
 const store = useDesktop()
 
-const sources: Record<RunSource, string> = { automatic: '自动触发', manual: '手动运行', preview: '草稿试跑' }
 const run = computed(() => store.data?.runs.find((value) => value.id === route.params.id))
 
 const entryLabel = computed(() => {
@@ -45,7 +43,7 @@ const selection = computed({
             <strong>{{ run.name }}</strong>
             <small class="muted">
               {{ dateTime(run.startedAt) }}
-              <template v-if="run.source"> · {{ sources[run.source] }}</template>
+              <template v-if="run.source"> · {{ sourceLabels[run.source] }}</template>
               <template v-if="entryLabel"> · {{ entryLabel }}</template>
             </small>
           </div>

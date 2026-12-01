@@ -6,12 +6,12 @@ import {
   isTrigger,
   outputOf,
   validateWorkflow,
-  workflowReference,
+  type CallNode,
   type Workflow
 } from '../shared/workflow'
 
-export function subWorkflowReferences(flow: Workflow) {
-  return flow.nodes.flatMap((node) => workflowReference(node) ?? [])
+export function subWorkflowReferences(flow: Workflow): CallNode[] {
+  return flow.nodes.filter((node): node is CallNode => node.type === 'call')
 }
 
 export function workflowContract(flow: Workflow): string {
@@ -26,17 +26,16 @@ export function preserveCallerEntries(flow: Workflow, previous: Workflow | undef
   const oldEntry = executionEntry(previous)
   const requiresSelection = executionEntries(flow).length > 1
   for (const caller of workflows) {
-    for (const node of caller.nodes) {
-      const reference = workflowReference(node)
-      if (reference?.workflowId !== flow.id) continue
-      if (reference.entryNodeId !== undefined) {
-        if (!executionEntry(flow, reference.entryNodeId)) throw new Error('该入口仍被子工作流调用，请先更新调用方')
+    for (const node of subWorkflowReferences(caller)) {
+      if (node.workflowId !== flow.id) continue
+      if (node.entryNodeId !== undefined) {
+        if (!executionEntry(flow, node.entryNodeId)) throw new Error('该入口仍被子工作流调用，请先更新调用方')
         continue
       }
       if (!requiresSelection) continue
       if (!oldEntry || !isTrigger(oldEntry) || !executionEntry(flow, oldEntry.id))
         throw new Error('原入口仍被子工作流调用，请保留该入口')
-      if (node.type === 'call') node.entryNodeId = oldEntry.id
+      node.entryNodeId = oldEntry.id
     }
   }
 }
@@ -54,14 +53,10 @@ export function workflowDependencies(flow: Workflow, workflows: Workflow[], draf
       if (!child) throw new Error('找不到被调用的工作流')
       if (!executionEntry(child, node.entryNodeId)) throw new Error(`请选择「${child.name}」的有效入口`)
       const expected = (inputOf(child)?.fields ?? []).map((field) => field.key)
-      if (node.args === undefined && expected.length && (expected.length !== 1 || expected[0] !== 'item'))
-        throw new Error('并行遍历的子工作流可以无参数，或声明一个名为 item 的输入字段')
-      const args = node.args
       if (
-        args &&
         !(
           (draft && parent === flow) ||
-          (expected.length === Object.keys(args).length && expected.every((key) => Object.hasOwn(args, key)))
+          (expected.length === Object.keys(node.args).length && expected.every((key) => Object.hasOwn(node.args, key)))
         )
       )
         throw new Error('子工作流调用参数与输入定义不一致')

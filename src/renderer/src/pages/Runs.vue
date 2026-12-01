@@ -2,7 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import type { Run, RunSource } from '../../../shared/ipc'
-import { dateTime, runLabels, useDesktop } from '../model'
+import { dateTime, formatDuration, runLabels, sourceLabels, useDesktop } from '../model'
 
 type StatusFilter = 'all' | 'success' | 'failed' | 'running' | 'aborted'
 type SourceFilter = 'all' | RunSource
@@ -10,12 +10,6 @@ type SourceFilter = 'all' | RunSource
 const route = useRoute()
 const router = useRouter()
 const store = useDesktop()
-
-const sourceLabels: Record<RunSource, string> = {
-  automatic: '自动触发',
-  manual: '手动运行',
-  preview: '草稿试跑'
-}
 
 const search = ref('')
 const statusFilter = ref<StatusFilter>('all')
@@ -152,13 +146,8 @@ function resetFilters(): void {
   page.value = 1
 }
 
-function formatDuration(run: Run): string {
-  if (!run.finishedAt) return run.status === 'running' ? '进行中' : '—'
-  const ms = Math.max(0, new Date(run.finishedAt).getTime() - new Date(run.startedAt).getTime())
-  if (ms < 1000) return `${ms}ms`
-  const sec = ms / 1000
-  if (sec < 60) return `${sec.toFixed(sec < 10 ? 2 : 1)}s`
-  return `${Math.floor(sec / 60)}m ${Math.round(sec % 60)}s`
+function runDuration(run: Run): string {
+  return formatDuration(run.startedAt, run.finishedAt, run.status === 'running' ? '进行中' : '—')
 }
 
 function failedStepError(run: Run): string | undefined {
@@ -294,7 +283,7 @@ function timeOnly(value: string): string {
                   <span class="status" :class="statusClass(run.status)">{{ runLabels[run.status] }}</span>
                 </div>
                 <div class="timeline-sub muted">
-                  <span class="tabular">耗时 {{ formatDuration(run) }}</span>
+                  <span class="tabular">耗时 {{ runDuration(run) }}</span>
                   <span>·</span>
                   <span class="tabular">{{ run.steps.length }} 个已执行节点</span>
                   <template v-if="failedStepError(run)">
@@ -351,14 +340,6 @@ function timeOnly(value: string): string {
 .runs-page .page-heading {
   margin-bottom: 2px;
   flex-wrap: wrap;
-}
-.tabular {
-  font-variant-numeric: tabular-nums;
-}
-.truncate {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 .source-tag {
   display: inline-flex;

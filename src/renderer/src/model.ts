@@ -1,8 +1,9 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { useToast } from '@nuxt/ui/composables/useToast'
-import type { Desktop, Run, Snapshot } from '../../shared/ipc'
-import { executionEntries, nodeLabel, type FlowNode, type Graph } from '../../shared/workflow'
+import type { Desktop, Run, RunSource, Snapshot } from '../../shared/ipc'
+import { builtinWorkflow, builtinWorkflows } from '../../shared/builtin-workflows'
+import { executionEntries, nodeLabel, type FlowNode, type Graph, type Workflow } from '../../shared/workflow'
 
 declare global {
   interface Window {
@@ -35,6 +36,34 @@ export const runLabels: Record<Run['status'], string> = {
   failed: '失败',
   interrupted: '应用退出中断',
   cancelled: '被新事件中断'
+}
+
+export const sourceLabels: Record<RunSource, string> = {
+  automatic: '自动触发',
+  manual: '手动运行',
+  preview: '草稿试跑'
+}
+
+export function allWorkflows(workflows?: readonly Workflow[]): Workflow[] {
+  return [...builtinWorkflows, ...(workflows ?? [])]
+}
+
+export function findWorkflow(id: string, workflows?: readonly Workflow[]): Workflow | undefined {
+  return builtinWorkflow(id) ?? workflows?.find((flow) => flow.id === id)
+}
+
+export function defaultCopyName(name: string): string {
+  const suffix = ' 副本'
+  return name.slice(0, 100 - suffix.length).trimEnd() + suffix
+}
+
+export function formatDuration(startedAt?: string | null, finishedAt?: string | null, empty = '—'): string {
+  if (!startedAt || !finishedAt) return empty
+  const ms = Math.max(0, new Date(finishedAt).getTime() - new Date(startedAt).getTime())
+  if (ms < 1000) return `${ms}ms`
+  const sec = ms / 1000
+  if (sec < 60) return `${sec.toFixed(sec < 10 ? 2 : 1)}s`
+  return `${Math.floor(sec / 60)}m ${Math.round(sec % 60)}s`
 }
 
 export { nodeIcons } from './node-icons'

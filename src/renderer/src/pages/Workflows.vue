@@ -2,11 +2,12 @@
 import { computed, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useToast } from '@nuxt/ui/composables/useToast'
-import { copy, desktop, errorMessage, useDesktop } from '../model'
+import { desktop, errorMessage, useDesktop } from '../model'
 import { nodeIcons, nodeTones } from '../node-icons'
 import { executionEntries, inputOf, isTrigger, validateWorkflow } from '../../../shared/workflow'
 import { builtinWorkflows } from '../../../shared/builtin-workflows'
 import type { Workflow } from '../../../shared/workflow'
+import CopyWorkflowDialog from '../components/CopyWorkflowDialog.vue'
 import RunEntryDialog from '../components/RunEntryDialog.vue'
 import RunResultPanel from '../components/RunResultPanel.vue'
 
@@ -15,12 +16,12 @@ const toast = useToast()
 const router = useRouter()
 const prompt = ref('')
 const aiOpen = ref(false)
-const action = ref<'new' | 'generate' | 'remove' | 'copy'>()
+const action = ref<'new' | 'generate' | 'remove'>()
 const toggling = ref<string>()
 const running = reactive(new Set<string>())
 const pending = computed(() => action.value !== undefined || toggling.value !== undefined)
 const deletion = ref<{ id: string; name: string }>()
-const copyDraft = ref<{ source: Workflow; name: string }>()
+const copySource = ref<Workflow>()
 
 const runChoice = ref<Workflow>()
 const activeRunTask = ref<{ taskId: string; name: string }>()
@@ -121,31 +122,7 @@ async function create(ai = false): Promise<void> {
 }
 
 function requestCopy(source: Workflow): void {
-  if (pending.value) return
-  const suffix = ' 副本'
-  copyDraft.value = { source, name: source.name.slice(0, 100 - suffix.length).trimEnd() + suffix }
-}
-
-function closeCopyDialog(): void {
-  if (!pending.value) copyDraft.value = undefined
-}
-
-async function confirmCopy(): Promise<void> {
-  const draft = copyDraft.value
-  const name = draft?.name.trim()
-  if (pending.value || !draft || !name) return
-  action.value = 'copy'
-  try {
-    const flow = { ...copy(draft.source), id: crypto.randomUUID(), name, enabled: false }
-    await desktop.save(flow)
-    copyDraft.value = undefined
-    await store.refresh()
-    await router.push({ name: 'editor', params: { id: flow.id } })
-  } catch (cause) {
-    toast.add({ title: errorMessage(cause), color: 'error' })
-  } finally {
-    action.value = undefined
-  }
+  if (!pending.value) copySource.value = source
 }
 
 const flowSearch = ref('')
@@ -301,37 +278,7 @@ const flowSections = computed(() => {
       @close="activeRunTask = undefined"
     />
     <RunEntryDialog :graph="runChoice" @select="runFrom" @close="runChoice = undefined" />
-    <UModal
-      :open="Boolean(copyDraft)"
-      title="复制流程"
-      :close="!pending"
-      :dismissible="!pending"
-      @update:open="!$event && closeCopyDialog()"
-    >
-      <template #body>
-        <form v-if="copyDraft" id="copy-workflow-form" class="fields" @submit.prevent="confirmCopy">
-          <label for="copy-workflow-name">新流程名称</label>
-          <UInput
-            id="copy-workflow-name"
-            v-model="copyDraft.name"
-            :maxlength="100"
-            :disabled="pending"
-            autofocus
-            class="full-width"
-          />
-        </form>
-      </template>
-      <template #footer>
-        <UButton color="neutral" variant="outline" :disabled="pending" @click="closeCopyDialog">取消</UButton>
-        <UButton
-          type="submit"
-          form="copy-workflow-form"
-          :disabled="pending || !copyDraft?.name.trim()"
-          :loading="action === 'copy'"
-          >复制</UButton
-        >
-      </template>
-    </UModal>
+    <CopyWorkflowDialog :source="copySource" :disabled="pending" @close="copySource = undefined" />
     <UModal
       :open="Boolean(deletion)"
       :close="!pending"

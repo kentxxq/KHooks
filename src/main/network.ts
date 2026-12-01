@@ -161,12 +161,16 @@ async function requestCompletion(
   return response
 }
 
+async function readCompletionMessage(response: Response): Promise<unknown> {
+  const payload = JSON.parse(await readText(response, contentLimit))
+  return payload?.choices?.[0]?.message?.content
+}
+
 export async function testAiService(options: AiOptions, fetcher: Fetch): Promise<void> {
   const signal = AbortSignal.timeout(45000)
   const response = await requestCompletion(options, [{ role: 'user', content: '请只回复 OK。' }], fetcher, signal)
   try {
-    const payload = JSON.parse(await readText(response, 256_000))
-    const content = payload?.choices?.[0]?.message?.content
+    const content = await readCompletionMessage(response)
     if (typeof content !== 'string' || !content.trim()) throw new Error()
   } catch {
     throw new Error(signal.aborted ? 'AI 请求超时' : 'AI 服务返回的对话响应格式无效')
@@ -189,7 +193,7 @@ export async function runLlm(
   const response = await requestCompletion(options, messages, fetcher, AbortSignal.any([signal, timeout]))
   let content: unknown
   try {
-    content = JSON.parse(await readText(response, contentLimit))?.choices?.[0]?.message?.content
+    content = await readCompletionMessage(response)
   } catch {
     signal.throwIfAborted()
     throw new Error(timeout.aborted ? 'AI 请求超时' : '无法读取 AI 服务响应')
@@ -224,9 +228,9 @@ export async function generateGraph(
     AbortSignal.timeout(45000)
   )
   try {
-    const payload = JSON.parse(await readText(response, 256_000))
-    const content = payload.choices[0].message.content as string
-    const raw = content.trim().replace(/^\x60\x60\x60(?:json)?\s*([\s\S]*?)\s*\x60\x60\x60$/i, '$1')
+    const message = await readCompletionMessage(response)
+    if (typeof message !== 'string') throw new Error()
+    const raw = message.trim().replace(/^\x60\x60\x60(?:json)?\s*([\s\S]*?)\s*\x60\x60\x60$/i, '$1')
     return JSON.parse(raw) as unknown
   } catch {
     throw new Error('AI 返回的流程格式无效')

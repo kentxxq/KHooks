@@ -81,6 +81,14 @@ h3 {
   align-items: center;
   gap: 8px;
 }
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+.truncate {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
 /* 全局壳层与居中胶囊顶栏 */
 .shell {
@@ -302,28 +310,6 @@ h3 {
   background: var(--ui-bg-muted);
 }
 
-/* 列表行（运行记录等） */
-.flow-row {
-  display: flex;
-  align-items: center;
-  gap: 20px;
-  min-height: 68px;
-  padding: 13px 20px;
-}
-.flow-row + .flow-row {
-  border-top: 1px solid var(--line);
-}
-.flow-row:hover {
-  background: var(--ui-bg-muted);
-}
-.row-main {
-  flex: 1;
-  display: grid;
-  gap: 4px;
-}
-.row-main small {
-  color: var(--dim);
-}
 .status {
   display: inline-flex;
   align-items: center;
@@ -898,29 +884,11 @@ h3 {
   gap: 4px;
 }
 .code-input,
-.reference,
 .result-code {
   font-family: Consolas, monospace;
 }
-.reference {
-  color: var(--dim);
-  font-size: 11px;
-  overflow-wrap: anywhere;
-}
 
 /* 运行结果 */
-.step-row {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-  padding: 8px;
-  border-radius: 6px;
-  width: 100%;
-}
-.step-row:hover,
-.step-row.chosen {
-  background: var(--ui-bg-elevated);
-}
 .result-code {
   margin-top: 10px;
   padding: 10px;

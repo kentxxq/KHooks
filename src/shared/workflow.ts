@@ -237,13 +237,8 @@ export type Workflow = z.infer<typeof workflowSchema>
 export type FlowNode = z.infer<typeof nodeSchema>
 export type TriggerNode = Extract<FlowNode, { type: 'manual' | 'interval' | 'fileWatch' | 'system' }>
 export type ChangeNode = Extract<FlowNode, { type: 'httpPoll' | 'valueChange' }>
+export type CallNode = Extract<FlowNode, { type: 'call' }>
 export type FlowEdge = z.infer<typeof edgeSchema>
-
-export function workflowReference(
-  node: FlowNode
-): { workflowId: string; entryNodeId?: string; args?: Record<string, string> } | undefined {
-  if (node.type === 'call') return node
-}
 
 export const nodeNames = {
   manual: '手动触发',
@@ -571,31 +566,37 @@ export function zodMessage(error: unknown): string {
   return name + issue.message
 }
 
-export function validateConnections(graph: Graph): string | undefined {
+function checkConnections(graph: Graph): {
+  error?: string
+  topology?: ReturnType<typeof graphTopology>
+  scopes?: ParallelScopes
+} {
   const nodes = new Map(graph.nodes.map((node) => [node.id, node]))
-  if (nodes.size !== graph.nodes.length) return '节点标识重复'
+  if (nodes.size !== graph.nodes.length) return { error: '节点标识重复' }
   const inputs = graph.nodes.filter((node) => node.type === 'input')
   if (inputs.length > 1 || (inputs.length && graph.nodes.some(isTrigger)))
-    return '每条流程只允许一个输入入口，输入节点不能与触发器共用'
-  if (graph.nodes.filter((node) => node.type === 'output').length > 1) return '每条流程只允许一个输出节点'
+    return { error: '每条流程只允许一个输入入口，输入节点不能与触发器共用' }
+  if (graph.nodes.filter((node) => node.type === 'output').length > 1) return { error: '每条流程只允许一个输出节点' }
   const edgeIds = new Set<string>()
   for (const edge of graph.edges) {
     const source = nodes.get(edge.from)
     const target = nodes.get(edge.to)
-    if (edgeIds.has(edge.id) || !source || !target || isEntry(target) || source.type === 'output') return '连线端点无效'
+    if (edgeIds.has(edge.id) || !source || !target || isEntry(target) || source.type === 'output')
+      return { error: '连线端点无效' }
     edgeIds.add(edge.id)
     // 条件节点运行期只按「是/否」出口调度,没有失败出口,直接拦截死分支。
-    if (edge.port === 'error' && source.type === 'condition') return '条件节点没有失败出口'
+    if (edge.port === 'error' && source.type === 'condition') return { error: '条件节点没有失败出口' }
     const validPort =
       edge.port === 'error'
         ? !isEntry(source)
         : source.type === 'condition'
           ? edge.port !== 'next'
           : edge.port === 'next'
-    if (!validPort) return '连线出口无效'
+    if (!validPort) return { error: '连线出口无效' }
   }
-  const { ordered, incoming } = graphTopology(graph)
-  if (ordered.length !== nodes.size) return '流程不能包含环路'
+  const topology = graphTopology(graph)
+  const { ordered, incoming } = topology
+  if (ordered.length !== nodes.size) return { error: '流程不能包含环路' }
   const roots = new Map<string, Set<string>>()
   for (const id of ordered) {
     const parents = incoming.get(id)!
@@ -607,21 +608,26 @@ export function validateConnections(graph: Graph): string | undefined {
     if (!parents.length) reachableFrom.add(id)
     for (const parent of parents) {
       for (const root of roots.get(parent)!) {
-        if (reachableFrom.has(root)) return '同一次运行中节点只能有一个入口'
+        if (reachableFrom.has(root)) return { error: '同一次运行中节点只能有一个入口' }
         reachableFrom.add(root)
       }
     }
     roots.set(id, reachableFrom)
   }
-  return analyzeParallelScopes(graph).connectionError
+  const scopes = analyzeParallelScopes(graph)
+  return { error: scopes.connectionError, topology, scopes }
+}
+
+export function validateConnections(graph: Graph): string | undefined {
+  return checkConnections(graph).error
 }
 
 export function validateWorkflow(graph: Graph): string | undefined {
-  const connections = validateConnections(graph)
-  if (connections) return connections
+  const checked = checkConnections(graph)
+  if (checked.error) return checked.error
   if (!graph.nodes.length) return '请添加处理节点'
   const entries = executionEntries(graph)
-  const topology = graphTopology(graph)
+  const topology = checked.topology!
   const roots = topology.ordered.filter((id) => !topology.incoming.get(id)!.length)
   const entryIds = new Set(entries.map(({ id }) => id))
   if (!entries.length || roots.some((id) => !entryIds.has(id))) return '请将所有节点连接到有效入口'
@@ -630,7 +636,7 @@ export function validateWorkflow(graph: Graph): string | undefined {
     return '输入字段名称不能重复'
   const connected = new Set(graph.edges.map(({ from }) => from))
   if (entries.some((entry) => isEntry(entry) && !connected.has(entry.id))) return '请为每个入口连接至少一个处理节点'
-  const scopes = analyzeParallelScopes(graph)
+  const scopes = checked.scopes!
   if (scopes.error) return scopes.error
   for (const node of graph.nodes) {
     const parents = commonParentIds(topology.incoming, node.id, scopes.collectorOf)
