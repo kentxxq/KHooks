@@ -3,7 +3,7 @@ import { setTimeout as wait } from 'node:timers/promises'
 import type { IpSample, Run, RunCall, RunStep, SiteResult } from '../shared/ipc'
 import { builtinWorkflow, createPublicIpQuery } from '../shared/builtin-workflows'
 import {
-  batchScope,
+  analyzeParallelScopes,
   changeConfig,
   changeKey,
   executionEntries,
@@ -12,13 +12,9 @@ import {
   inputOf,
   isChangeNode,
   isTrigger,
-  nodeConfig,
   outputOf,
   upstreamOf,
-  readField,
   renderExpression,
-  upgradeBatchHttp,
-  upgradeBatchNodes,
   validateConnections,
   validateWorkflow,
   workflowSchema,
@@ -28,11 +24,10 @@ import {
   type FlowEdge,
   type FlowNode,
   type Graph,
-  type ParallelAction,
   type TriggerNode,
   type Workflow
 } from '../shared/workflow'
-import { executeAction } from './actions'
+import { executeAction, tallyVotes } from './actions'
 import { collectBatch, type BatchResult } from './batch'
 import { watchFiles } from './file-watch'
 import { HttpError, pollHttp, samePollValue, tally, type AiOptions, type Fetch } from './network'
@@ -144,7 +139,7 @@ function historySnapshot(flow: Workflow): Workflow {
 function historyNode(node: FlowNode): FlowNode {
   switch (node.type) {
     case 'http':
-      return { ...node, url: '', headers: [], body: '', ...(node.items === undefined ? {} : { items: '' }) }
+      return { ...node, url: '', headers: [], body: '' }
     case 'httpPoll':
       return { ...node, url: '', headers: [] }
     case 'notification':
@@ -157,16 +152,14 @@ function historyNode(node: FlowNode): FlowNode {
       return { ...node, args: {} }
     case 'output':
       return { ...node, fields: {} }
-    case 'parallel': {
-      const target = node.target
-      if (target?.kind === 'node') {
-        const config = nodeConfig(historyNode({ ...target.config, id: node.id, x: 0, y: 0 })) as ParallelAction
-        return { ...node, items: '', target: { ...target, config } }
-      }
-      return { ...node, items: '', target: target && { ...target, args: {} } }
-    }
+    case 'parallel':
+      return { ...node, items: '' }
     case 'extract':
-      return { ...node, value: '', mode: '', selector: '', ...(node.batch ? { batch: { items: '' } } : {}) }
+      return { ...node, value: '', mode: '', selector: '' }
+    case 'vote':
+      return { ...node, items: '', ...(node.value === undefined ? {} : { value: '' }) }
+    case 'collect':
+      return { ...node, value: '' }
     case 'valueChange':
       return { ...node, value: '' }
     default:
@@ -177,7 +170,6 @@ function historyNode(node: FlowNode): FlowNode {
 function historyOutput(node: FlowNode, output: unknown): unknown {
   switch (node.type) {
     case 'http':
-      if (node.items !== undefined) return batchHistory(output)
       return { status: (output as { status: number }).status }
     case 'httpPoll': {
       const { status, triggeredAt, changed } = output as { status: number; triggeredAt: string; changed?: boolean }
@@ -190,24 +182,28 @@ function historyOutput(node: FlowNode, output: unknown): unknown {
     case 'llm':
       return { format: node.format }
     case 'input':
-      return undefined
     case 'extract':
-      return node.batch ? batchHistory(output) : undefined
+      return undefined
     case 'call':
       return { fields: Object.keys(output as object) }
     case 'parallel':
-      return { count: (output as { results: unknown[] }).results.length }
+      return { count: (output as { count: number }).count }
+    case 'collect': {
+      const { values, results } = output as { values: unknown[]; results: unknown[] }
+      return { count: results.length, succeeded: values.length }
+    }
+    case 'vote': {
+      const { winner, winnerVotes, votes } = output as {
+        winner: string
+        winnerVotes: number
+        votes: Record<string, number>
+      }
+      return { winner, winnerVotes, votes }
+    }
     case 'valueChange':
       return { changed: (output as { changed: boolean }).changed }
     default:
       return output
-  }
-}
-
-function batchHistory(output: unknown) {
-  const { results } = output as { results: BatchResult[] }
-  return {
-    results: results.map(({ index, error }) => ({ index, ...(error === undefined ? { success: true } : { error }) }))
   }
 }
 
@@ -377,7 +373,6 @@ export class Engine {
     let flow: Workflow
     try {
       flow = workflowSchema.parse({ ...input, enabled: false })
-      upgradeBatchNodes(flow)
     } catch (error) {
       throw new Error('流程配置无效：' + zodMessage(error))
     }
@@ -469,8 +464,9 @@ export class Engine {
     draft?: Graph,
     intent: 'saved' | 'preview' | 'legacy' = 'legacy',
     inputs: Record<string, unknown> = {},
-    entryNodeId?: string
-  ): Promise<void> {
+    entryNodeId?: string,
+    waitForCompletion = true
+  ): Promise<string | undefined> {
     const saved = this.store.state.workflows.find((item) => item.id === id)
     if (!saved) throw new Error('流程不存在')
     const preview = draft !== undefined
@@ -479,7 +475,6 @@ export class Engine {
     if (preview) {
       try {
         flow = { ...graphSchema.parse(draft), id, enabled: false }
-        upgradeBatchNodes(flow)
       } catch (error) {
         throw new Error('流程配置无效：' + zodMessage(error))
       }
@@ -496,7 +491,9 @@ export class Engine {
     validateInputs(flow, inputs)
     const sample: Sample = () => ({ payload: manualPayload(entry, inputs) })
     const result = await this.admit(id, sample, { flow, manual: true, preview, entryNodeId: entry.id })
-    if (intent !== 'saved' || (saved.busyPolicy ?? 'skip') === 'skip') await result?.done
+    if (waitForCompletion && (intent !== 'saved' || (saved.busyPolicy ?? 'skip') === 'skip')) await result?.done
+    else await result?.started
+    return result?.taskId
   }
 
   private admit(
@@ -509,7 +506,7 @@ export class Engine {
       manual?: boolean
       preview?: boolean
     }
-  ): Promise<{ done: Promise<void> } | undefined> {
+  ): Promise<{ taskId: string; started?: Promise<void>; done?: Promise<void> } | undefined> {
     const occupiedOnArrival = this.busy.has(id) || this.ready.has(id)
     const before = this.admissions.get(id)
     const admission = Promise.resolve(before)
@@ -569,7 +566,8 @@ export class Engine {
         }
         if (replace) this.busy.get(id)?.controller.abort('latest')
         const active = this.pump(id)
-        if (active?.id === job.id) return { done: active.done }
+        if (active?.id === job.id) return { taskId: job.id, started: active.started, done: active.done }
+        return { taskId: job.id }
       })
       .finally(() => {
         if (this.admissions.get(id) === admission) this.admissions.delete(id)
@@ -578,7 +576,7 @@ export class Engine {
     return admission
   }
 
-  private pump(id: string): { id: string; done: Promise<void> } | undefined {
+  private pump(id: string): { id: string; started: Promise<void>; done: Promise<void> } | undefined {
     if (this.abort.signal.aborted || this.busy.has(id)) return
     const flow = this.store.state.workflows.find((item) => item.id === id)
     if (!flow) return
@@ -591,9 +589,14 @@ export class Engine {
     if (!job) return
     if (job === ready) this.ready.delete(id)
     const controller = new AbortController()
+    let markStarted!: () => void
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve
+    })
     const done = Promise.resolve()
-      .then(() => this.execute(job, controller.signal, job !== ready))
+      .then(() => this.execute(job, controller.signal, job !== ready, markStarted))
       .finally(() => {
+        markStarted()
         this.busy.delete(id)
       })
     this.busy.set(id, { controller, done })
@@ -605,10 +608,10 @@ export class Engine {
         this.pump(id)
       }
     )
-    return { id: job.id, done }
+    return { id: job.id, started, done }
   }
 
-  private async execute(job: Job, signal: AbortSignal, durable: boolean): Promise<void> {
+  private async execute(job: Job, signal: AbortSignal, durable: boolean, onStarted?: () => void): Promise<void> {
     const { flow, payload } = job
     const trigger = jobEntry(job)
     if (!trigger) throw new Error('请添加处理节点')
@@ -640,6 +643,7 @@ export class Engine {
       draft.runs.unshift(run)
       return true
     })
+    onStarted?.()
     if (!started) return
 
     const dependencies = job.dependencies ?? []
@@ -689,11 +693,11 @@ export class Engine {
         const query = createPublicIpQuery(node.sites)
         const result = await executeGraph(query, executionEntry(query)!, {}, async () => {})
         signal.throwIfAborted()
-        const rows = readField(result.outputs, 'extract.results') as BatchResult[] | undefined
+        const rows = result.collected.get('count')
         const results: SiteResult[] = node.sites.map(({ id }, index) => {
           const row = rows?.[index]
-          return row?.error === undefined && row?.value
-            ? { id, ip: (row.value as { ip: string }).ip }
+          return row?.error === undefined && typeof row?.value === 'string'
+            ? { id, ip: row.value }
             : { id, error: row?.error ?? result.error ?? '未取得站点结果' }
         })
         const previousIp =
@@ -732,7 +736,12 @@ export class Engine {
       recordStep: (step: RunStep, edge?: FlowEdge) => Promise<void>,
       scope?: CallScope,
       changes = calledBaselines
-    ): Promise<{ error?: string; value?: Record<string, unknown>; outputs: Record<string, unknown> }> => {
+    ): Promise<{
+      error?: string
+      value?: Record<string, unknown>
+      outputs: Record<string, unknown>
+      collected: Map<string, BatchResult[]>
+    }> => {
       const nodes = new Map(graph.nodes.map((node) => [node.id, node]))
       const outgoing = new Map<string, FlowEdge[]>()
       for (const edge of graph.edges) {
@@ -740,6 +749,8 @@ export class Engine {
         if (edges) edges.push(edge)
         else outgoing.set(edge.from, [edge])
       }
+      const scopes = analyzeParallelScopes(graph)
+      const collected = new Map<string, BatchResult[]>()
       const outputs: Record<string, unknown> = Object.create(null)
       let graphError: string | undefined
       const invoke = async (
@@ -773,73 +784,42 @@ export class Engine {
         for (const [key, value] of childChanges) changes.set(key, value)
         return result.value
       }
-      const executeCall = async (node: Extract<FlowNode, { type: 'call' | 'parallel' }>, step: RunStep) => {
-        if (node.type === 'parallel' && node.target?.kind === 'node') {
-          const items = renderExpression(node.items, outputs)
-          if (!Array.isArray(items)) throw new Error('并行遍历需要数组')
-          const action = { ...node.target.config, id: node.id, x: 0, y: 0 }
-          const iterations = (step.iterations ??= [])
-          const results = await collectBatch(items, signal, async (item, index) => {
-            const trace = {
-              nodeId: action.id,
-              type: action.type,
-              attempts: 0,
-              startedAt: new Date().toISOString()
-            } satisfies RunStep
-            const result: RunStep & { attempts: number } = trace
-            const scoped = { ...outputs, [batchScope]: { item } }
-            iterations.push({ index, step: result })
-            try {
-              const value = await runWithRetry(action, result, () =>
-                executeAction(action, scoped, signal, services, result)
-              )
-              result.output = historyOutput(action, value)
-              return value
-            } catch (error) {
-              result.error = error instanceof Error ? error.message : String(error)
-              throw error
-            } finally {
-              result.finishedAt = new Date().toISOString()
-            }
-          })
-          return { results }
-        }
+      const executeCall = async (
+        node: Extract<FlowNode, { type: 'call' }>,
+        step: RunStep,
+        currentOutputs: Record<string, unknown>,
+        itemIndex?: number
+      ) => {
         const reference = workflowReference(node)
         const target = reference && byId.get(reference.workflowId)
         if (!target || !reference) throw new Error('任务快照缺少子工作流')
         const origin = scope ?? { anchor: node.id, fingerprint: valueFingerprint(flow, node, dependencies) }
-        const path = scope ? `${scope.path}.${node.id}` : node.id
-        if (node.type === 'call') {
-          const values = Object.fromEntries(
-            Object.entries(node.args).map(([key, expression]) => [key, renderExpression(expression, outputs)])
-          )
-          return invoke(target, reference.entryNodeId, values, step, { ...origin, path })
-        }
-        const items = renderExpression(node.items, outputs)
-        if (!Array.isArray(items)) throw new Error('并行遍历需要数组')
-        const receivesItem = Boolean(inputOf(target)?.fields.length)
-        const results = await collectBatch(items, signal, (item, index) => {
-          const scoped = { ...outputs, [batchScope]: { item } }
-          const values = reference.args
-            ? Object.fromEntries(
-                Object.entries(reference.args).map(([key, expression]) => [key, renderExpression(expression, scoped)])
-              )
-            : receivesItem
-              ? { item }
-              : {}
-          return invoke(
-            target,
-            reference.entryNodeId,
-            values,
-            step,
-            { ...origin, path: `${path}.item-${index}` },
-            index
-          )
-        })
-        return { results }
+        const basePath = scope ? `${scope.path}.${node.id}` : node.id
+        const path = itemIndex === undefined ? basePath : `${basePath}.item-${itemIndex}`
+        const values = Object.fromEntries(
+          Object.entries(node.args).map(([key, expression]) => [key, renderExpression(expression, currentOutputs)])
+        )
+        return invoke(target, reference.entryNodeId, values, step, { ...origin, path }, itemIndex)
       }
-      const executeNode = async (node: FlowNode, incoming?: FlowEdge): Promise<void> => {
-        if (signal.aborted || graphError !== undefined) return
+      type IterationContext = {
+        stopAt?: string
+        itemIndex: number
+        aborted: () => boolean
+        onError: (message: string) => void
+        onReachCollector: (edge?: FlowEdge) => void
+        record: (node: FlowNode, step: RunStep, incoming?: FlowEdge) => void
+      }
+      const executeNode = async (
+        node: FlowNode,
+        incoming: FlowEdge | undefined,
+        currentOutputs: Record<string, unknown>,
+        iteration?: IterationContext
+      ): Promise<void> => {
+        if (signal.aborted || (iteration ? iteration.aborted() : graphError !== undefined)) return
+        if (iteration && iteration.stopAt === node.id) {
+          iteration.onReachCollector(incoming)
+          return
+        }
         const step: RunStep & { attempts: number } = {
           nodeId: node.id,
           type: node.type,
@@ -849,19 +829,33 @@ export class Engine {
         let port: FlowEdge['port'] = 'next'
         const edges = outgoing.get(node.id) ?? []
         let output: unknown
+        let parallelItems: unknown[] | undefined
         try {
           if (isTrigger(node) || node.type === 'input') {
             output = input
             step.attempts = 1
           } else {
             output = await runWithRetry(node, step, async () => {
-              if (isChangeNode(node)) return observeChange(node, step, outputs, scope, changes)
-              if (node.type === 'call' || node.type === 'parallel') return executeCall(node, step)
-              if (node.type === 'http' && node.items !== undefined) {
-                const legacy = upgradeBatchHttp(nodeConfig(node))!
-                return executeCall({ ...legacy, id: node.id, x: node.x, y: node.y }, step)
+              if (node.type === 'parallel') {
+                const items = renderExpression(node.items, currentOutputs)
+                if (!Array.isArray(items)) throw new Error('并行遍历需要数组')
+                parallelItems = items
+                return { count: items.length }
               }
-              return executeAction(node, outputs, signal, services, step)
+              if (node.type === 'collect') {
+                const rows = collected.get(node.id)
+                if (!rows) throw new Error('汇总结果节点需连接在并行遍历下游')
+                const values = rows
+                  .filter((row): row is Extract<BatchResult, { error?: never }> => row.error === undefined)
+                  .map((row) => row.value)
+                return { values, results: rows }
+              }
+              if (node.type === 'vote' && collected.has(node.id)) {
+                return tallyVotes(collected.get(node.id)!)
+              }
+              if (isChangeNode(node)) return observeChange(node, step, currentOutputs, scope, changes)
+              if (node.type === 'call') return executeCall(node, step, currentOutputs, iteration?.itemIndex)
+              return executeAction(node, currentOutputs, signal, services, step)
             })
           }
           if (node.type === 'condition') port = (output as { matched: boolean }).matched ? 'yes' : 'no'
@@ -876,7 +870,10 @@ export class Engine {
               : String(error)
           if (!signal.aborted) {
             port = 'error'
-            if (!edges.some((edge) => edge.port === 'error')) graphError ??= step.error
+            if (!edges.some((edge) => edge.port === 'error')) {
+              if (iteration) iteration.onError(step.error)
+              else graphError ??= step.error
+            }
             output = {
               error: {
                 message: step.error,
@@ -887,28 +884,147 @@ export class Engine {
           }
         }
         step.finishedAt = new Date().toISOString()
-        outputs[node.id] = output
-        await recordStep(step, incoming)
-        if (signal.aborted || graphError !== undefined) return
+        currentOutputs[node.id] = output
+        if (iteration) iteration.record(node, step, incoming)
+        else await recordStep(step, incoming)
+        if (signal.aborted || (iteration ? iteration.aborted() : graphError !== undefined)) return
+
+        if (node.type === 'parallel' && port === 'next' && parallelItems !== undefined) {
+          const startEdges = edges.filter((edge) => edge.port === 'next')
+          if (!startEdges.length) return
+          const collectorId = scopes.collectorByParallel.get(node.id)
+          const bodyOrder: string[] = []
+          const bodyTraces = new Map<
+            string,
+            { node: FlowNode; iterations: { index: number; step: RunStep }[]; edge?: FlowEdge }
+          >()
+          const batchResults = await collectBatch(parallelItems, signal, async (item, index) => {
+            const itemOutputs: Record<string, unknown> = Object.assign(Object.create(null), currentOutputs, {
+              [node.id]: { item, index }
+            })
+            let itemError: string | undefined
+            let reachedCollector = false
+            let collectorIncoming: FlowEdge | undefined
+            const itemContext: IterationContext = {
+              stopAt: collectorId,
+              itemIndex: index,
+              aborted: () => itemError !== undefined,
+              onError: (message) => {
+                itemError ??= message
+              },
+              onReachCollector: (edge) => {
+                reachedCollector = true
+                collectorIncoming = edge
+              },
+              record: (bodyNode, bodyStep, bodyEdge) => {
+                let entryTrace = bodyTraces.get(bodyNode.id)
+                if (!entryTrace) {
+                  entryTrace = { node: bodyNode, iterations: [], edge: bodyEdge }
+                  bodyTraces.set(bodyNode.id, entryTrace)
+                  bodyOrder.push(bodyNode.id)
+                } else if (!entryTrace.edge && bodyEdge) {
+                  entryTrace.edge = bodyEdge
+                }
+                entryTrace.iterations.push({ index, step: bodyStep })
+              }
+            }
+            const branches = await Promise.allSettled(
+              startEdges.map((edge) => executeNode(nodes.get(edge.to)!, edge, itemOutputs, itemContext))
+            )
+            const rejected = branches.find((result) => result.status === 'rejected')
+            if (rejected) throw rejected.reason
+            if (itemError !== undefined) throw new Error(itemError)
+            return { outputs: itemOutputs, reachedCollector, collectorIncoming }
+          })
+          signal.throwIfAborted()
+          for (const id of bodyOrder) {
+            const trace = bodyTraces.get(id)!
+            trace.iterations.sort((a, b) => a.index - b.index)
+            const calls = trace.iterations.flatMap((entry) => entry.step.calls ?? [])
+            const succeeded = trace.iterations.filter((entry) => !entry.step.error).length
+            const failedCount = trace.iterations.length - succeeded
+            const startedAt = trace.iterations
+              .map((entry) => entry.step.startedAt)
+              .filter((value): value is string => Boolean(value))
+              .sort()[0]
+            const finishedAt = trace.iterations
+              .map((entry) => entry.step.finishedAt)
+              .filter((value): value is string => Boolean(value))
+              .sort()
+              .at(-1)
+            await recordStep(
+              {
+                nodeId: trace.node.id,
+                type: trace.node.type,
+                startedAt,
+                finishedAt,
+                output: { total: trace.iterations.length, succeeded, failed: failedCount },
+                iterations: trace.iterations,
+                ...(calls.length ? { calls } : {})
+              },
+              trace.edge
+            )
+          }
+          if (collectorId) {
+            const collectorNode = nodes.get(collectorId)!
+            const collectorExpr =
+              collectorNode.type === 'collect'
+                ? collectorNode.value
+                : collectorNode.type === 'vote'
+                  ? (collectorNode.value ?? 'null')
+                  : 'null'
+            let collectorEdge: FlowEdge | undefined
+            const rows: BatchResult[] = []
+            for (const row of batchResults) {
+              if (row.error !== undefined) {
+                rows.push({ index: row.index, item: row.item, error: row.error })
+                continue
+              }
+              const done = row.value as {
+                outputs: Record<string, unknown>
+                reachedCollector: boolean
+                collectorIncoming?: FlowEdge
+              }
+              if (!done.reachedCollector) continue
+              collectorEdge ??= done.collectorIncoming
+              try {
+                rows.push({ index: row.index, item: row.item, value: renderExpression(collectorExpr, done.outputs) })
+              } catch (error) {
+                rows.push({
+                  index: row.index,
+                  item: row.item,
+                  error: error instanceof Error ? error.message : String(error)
+                })
+              }
+            }
+            collectorEdge ??= graph.edges.find((edge) => edge.to === collectorId)
+            collected.set(collectorId, rows)
+            await executeNode(collectorNode, collectorEdge, currentOutputs)
+          }
+          return
+        }
+
         const branches = await Promise.allSettled(
-          edges.filter((edge) => edge.port === port).map((edge) => executeNode(nodes.get(edge.to)!, edge))
+          edges
+            .filter((edge) => edge.port === port)
+            .map((edge) => executeNode(nodes.get(edge.to)!, edge, currentOutputs, iteration))
         )
         const rejected = branches.find((result) => result.status === 'rejected')
         if (rejected) throw rejected.reason
       }
-      await executeNode(entry)
+      await executeNode(entry, undefined, outputs)
       const output = outputOf(graph)
-      if (graphError !== undefined || signal.aborted) return { error: graphError, outputs }
-      if (!output || Object.keys(output.fields).length === 0) return { value: {}, outputs }
+      if (graphError !== undefined || signal.aborted) return { error: graphError, outputs, collected }
+      if (!output || Object.keys(output.fields).length === 0) return { value: {}, outputs, collected }
       const value = outputs[output.id] as Record<string, unknown> | undefined
       if (!value) {
         if (!scope && executionEntries(graph).length > 1 && !upstreamOf(graph, output.id).includes(entry))
-          return { value: {}, outputs }
+          return { value: {}, outputs, collected }
         const error = '子工作流未到达输出节点'
         await recordStep({ nodeId: output.id, type: output.type, error })
-        return { error, outputs }
+        return { error, outputs, collected }
       }
-      return { value, outputs }
+      return { value, outputs, collected }
     }
 
     let failed = false

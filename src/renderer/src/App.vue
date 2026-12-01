@@ -41,7 +41,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <UApp :toaster="{ duration: 3000, max: 3, position: 'top-right' }">
+  <UApp :toaster="{ duration: 3000, max: 3, position: 'bottom-right' }">
     <div class="shell">
       <header class="topbar">
         <RouterLink to="/" class="brand" aria-label="KHooks 首页">

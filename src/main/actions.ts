@@ -6,7 +6,6 @@ import writeFileAtomic from 'write-file-atomic'
 import { JSONPath } from 'jsonpath-plus'
 import type { RunStep } from '../shared/ipc'
 import {
-  batchScope,
   evaluate,
   parseHttpUrl,
   readField,
@@ -15,7 +14,6 @@ import {
   renderTemplate,
   type FlowNode
 } from '../shared/workflow'
-import { collectBatch, type BatchResult } from './batch'
 import { fetchData, runLlm, type AiOptions, type Fetch } from './network'
 
 type Action = Exclude<
@@ -31,6 +29,7 @@ type Action = Exclude<
       | 'input'
       | 'call'
       | 'parallel'
+      | 'collect'
       | 'valueChange'
   }
 >
@@ -125,26 +124,6 @@ export async function executeAction(
         Object.entries(node.fields).map(([key, value]) => [key, renderExpression(value, outputs)])
       )
     case 'extract': {
-      if (node.batch) {
-        const items = renderExpression(node.batch.items, outputs)
-        if (!Array.isArray(items)) throw new Error('批量提取需要结果数组')
-        const extract = { ...node, batch: undefined }
-        const fields = node.batch.fields
-        const results = await collectBatch(items, signal, async (item) => {
-          const row = item as BatchResult | null
-          if (!row || typeof row !== 'object' || !Object.hasOwn(row, 'item'))
-            throw new Error('批量提取需要请求或遍历结果')
-          if (row.error !== undefined) throw new Error(row.error)
-          const scope = { ...outputs, [batchScope]: { item: row } }
-          const { value } = (await executeAction(extract, scope, signal, services, {})) as { value: unknown }
-          if (!fields) return value
-          const projected = { ...scope, [batchScope]: { item: row, value } }
-          return Object.fromEntries(
-            Object.entries(fields).map(([key, expression]) => [key, renderExpression(expression, projected)])
-          )
-        })
-        return { results: results.map((row) => ({ ...row, item: (row.item as BatchResult | null)?.item })) }
-      }
       let value = renderExpression(node.value, outputs)
       const mode = renderTemplate(node.mode, outputs)
       const selector = renderTemplate(node.selector, outputs)
@@ -180,15 +159,12 @@ export async function executeAction(
     case 'vote': {
       const items = renderExpression(node.items, outputs)
       if (!Array.isArray(items)) throw new Error('计票需要数组')
-      const counts = new Map<string, number>()
-      for (const item of items) {
-        const value: unknown = node.field ? readField({ item }, `item.${node.field}`) : item
-        if (typeof value === 'string' && value) counts.set(value, (counts.get(value) ?? 0) + 1)
-      }
-      const winnerVotes = [...counts.values()].reduce((highest, count) => Math.max(highest, count), 0)
-      const winners = [...counts.keys()].filter((key) => counts.get(key) === winnerVotes)
-      if (winners.length !== 1) throw new Error(winnerVotes ? '最高票平票' : '没有有效的计票结果')
-      return { winner: winners[0], winnerVotes, votes: Object.fromEntries(counts) }
+      const results = items.map((item, index) => ({
+        index,
+        item,
+        value: node.field ? readField({ item }, `item.${node.field}`) : item
+      }))
+      return tallyVotes(results)
     }
     case 'data':
       return {
@@ -247,6 +223,18 @@ export async function executeAction(
       return { seconds: node.seconds }
     }
   }
+}
+
+export function tallyVotes(rows: { index: number; item: unknown; value?: unknown; error?: string }[]) {
+  const counts = new Map<string, number>()
+  for (const row of rows) {
+    if (row.error !== undefined) continue
+    if (typeof row.value === 'string' && row.value) counts.set(row.value, (counts.get(row.value) ?? 0) + 1)
+  }
+  const winnerVotes = [...counts.values()].reduce((highest, count) => Math.max(highest, count), 0)
+  const winners = [...counts.keys()].filter((key) => counts.get(key) === winnerVotes)
+  if (winners.length !== 1) throw new Error(winnerVotes ? '最高票平票' : '没有有效的计票结果')
+  return { winner: winners[0], winnerVotes, votes: Object.fromEntries(counts), results: rows }
 }
 
 function parseFileJson(value: string): unknown {

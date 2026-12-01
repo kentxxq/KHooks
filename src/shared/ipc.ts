@@ -84,7 +84,7 @@ export interface Desktop {
   saveComponent(component: ComponentInput): Promise<void>
   remove(id: string): Promise<void>
   enable(id: string, enabled: boolean): Promise<void>
-  run(id: string, draft?: Graph, inputs?: Record<string, unknown>, entryNodeId?: string): Promise<void>
+  run(id: string, draft?: Graph, inputs?: Record<string, unknown>, entryNodeId?: string): Promise<string | undefined>
   pickPath(target: 'file' | 'directory' | 'write'): Promise<string | undefined>
   probe(site: SiteConfig): Promise<SiteResult>
   settings(settings: Omit<Settings, 'hasAiKey' | 'theme' | 'autoCheckUpdate'> & { aiKey?: string }): Promise<void>

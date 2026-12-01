@@ -1,26 +1,19 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useToast } from '@nuxt/ui/composables/useToast'
 import {
-  asParallelAction,
-  batchScope,
+  analyzeParallelScopes,
   conversions,
   createSiteConfig,
-  createNode,
-  exactFieldRef,
   fileEvents,
+  inferArrayItemKeys,
   inputOf,
   isEntry,
-  mapNodeTemplates,
   methods,
-  nodeConfig,
   nodeLabel,
-  nodeNames,
   outputFields,
   parentsOf,
   parameterTypes,
-  parallelActionTypes,
-  replaceFieldRefs,
   siteId,
   sites,
   systemEvents,
@@ -40,7 +33,6 @@ const props = defineProps<{
   node: FlowNode
   graph: Graph
   readonly: boolean
-  scopedFields?: { id: string; label: string }[]
 }>()
 const emit = defineEmits<{ change: [node: FlowNode] }>()
 const toast = useToast()
@@ -67,7 +59,6 @@ const typeOptions = parameterTypes.map((value) => ({
 const testing = ref<Partial<Record<SiteId, boolean>>>({})
 const pathErrors = ref<Partial<Record<SiteId, { path: string; message: string }>>>({})
 const variableFields = computed<{ id: string; label: string }[]>((previous) => {
-  if (props.scopedFields) return props.scopedFields
   const parents = parentsOf(props.graph, props.node.id)
   const fields = parents.flatMap((node, index) => {
     const next = parents[index - 1] ?? props.node
@@ -80,7 +71,7 @@ const variableFields = computed<{ id: string; label: string }[]>((previous) => {
           { key: 'error.attempts', label: '尝试次数' },
           ...(node.type === 'http' ? [{ key: 'error.status', label: 'HTTP 状态码' }] : [])
         ]
-      : outputFields(node, lookup)
+      : outputFields(node, lookup, props.graph)
     const label = nodeLabel(props.graph, node)
     return fields.map((field) => ({
       id: node.id + '.' + field.key,
@@ -95,78 +86,36 @@ const variableFields = computed<{ id: string; label: string }[]>((previous) => {
     return previous
   return fields
 })
+const nodeOutputs = computed(() => outputFields(props.node, lookup, props.graph))
+const inParallelCollector = computed(() => analyzeParallelScopes(props.graph).collectorOf.has(props.node.id))
+const voteFieldSuggestions = computed(() =>
+  props.node.type === 'vote' && !inParallelCollector.value
+    ? inferArrayItemKeys(props.graph, props.node.id, props.node.items)
+    : []
+)
 const conditionRules = computed<Rule[]>(() =>
   props.node.type === 'condition' ? (props.node.group?.rules ?? [asRule(props.node)]) : []
 )
-const batchFields = computed(() => {
-  const fields = [...variableFields.value, { id: `${batchScope}.item`, label: '当前项' }]
-  const node = props.node
-  if (node.type === 'extract')
-    return [
-      ...fields,
-      { id: `${batchScope}.item.item`, label: '当前项 · 原始输入' },
-      { id: `${batchScope}.item.value`, label: '当前项 · 运行结果' },
-      { id: `${batchScope}.item.value.body`, label: '当前项 · HTTP 响应内容' }
-    ]
-  if (node.type !== 'parallel') return fields
-  const source = parentsOf(props.graph, node.id).find((item) => exactFieldRef(node.items) === `${item.id}.value`)
-  const literal = source?.type === 'data' && !source.mapping ? source.value : node.items
-  try {
-    const values: unknown = JSON.parse(literal)
-    const example =
-      Array.isArray(values) && values.find((value) => value && typeof value === 'object' && !Array.isArray(value))
-    if (example) {
-      for (const key of Object.keys(example).filter((key) => /^[\w-]+$/.test(key))) {
-        fields.push({ id: `${batchScope}.item.${key}`, label: `当前项 · ${key}` })
-      }
-    }
-  } catch {
-    // 运行时生成的数组仍可手动引用其字段。
-  }
-  return fields
-})
-const iterationAction = computed(() => {
-  const node = props.node
-  return node.type === 'parallel' && node.target?.kind === 'node'
-    ? { ...node.target.config, id: node.id, x: 0, y: 0 }
-    : undefined
-})
-const componentOptions = computed(() =>
-  (store.data?.components ?? []).flatMap((component) => {
-    const config = asParallelAction(component.config)
-    return config ? [{ ...component, config }] : []
-  })
+const extractModeVariable = ref(false)
+watch(
+  () => (props.node.type === 'extract' ? props.node.mode : ''),
+  (mode) => {
+    if (mode !== 'text' && mode !== 'json') extractModeVariable.value = true
+  },
+  { immediate: true }
 )
-const selectedIteration = computed(() => {
-  const node = props.node
-  if (node.type !== 'parallel') return
-  if (node.target?.kind === 'node') {
-    return node.target.componentId ? `component:${node.target.componentId}` : `node:${node.target.config.type}`
-  }
-  const ref = workflowReference(node)
-  return ref?.workflowId ? `workflow:${ref.workflowId}` : undefined
-})
-const iterationOptions = computed(() => {
-  const options = [
-    ...parallelActionTypes.map((type) => ({ label: `节点 · ${nodeNames[type]}`, value: `node:${type}` })),
-    ...componentOptions.value.map(({ id, name }) => ({ label: `组件 · ${name}`, value: `component:${id}` })),
-    ...workflowOptions.value.map(({ label, value }) => ({ label: `工作流 · ${label}`, value: `workflow:${value}` }))
-  ]
-  const node = props.node
-  const current = selectedIteration.value
-  if (current && !options.some(({ value }) => value === current) && node.type === 'parallel') {
-    const label = node.target?.kind === 'node' ? node.target.name : callTarget.value?.name
-    options.push({ value: current, label: label ?? current })
-  }
-  return options
-})
-const iterationArgs = computed<Record<string, string>>(() => {
-  const node = props.node
-  if (node.type !== 'parallel') return {}
-  if (node.target?.kind === 'workflow') return node.target.args
-  return callTarget.value && inputOf(callTarget.value)?.fields.some(({ key }) => key === 'item')
-    ? { item: `@{${batchScope}.item}` }
-    : {}
+const extractModeOptions = [
+  { value: 'text', label: '文本 / 正则' },
+  { value: 'json', label: 'JSON (JSONPath)' }
+]
+const extractCheckOptions = [
+  { label: '无', value: 'none' },
+  { label: 'IPv4', value: 'ipv4' }
+]
+const extractSelectorLabel = computed(() => {
+  if (props.node.type !== 'extract') return ''
+  if (extractModeVariable.value) return 'JSONPath 或正则捕获组'
+  return props.node.mode === 'json' ? 'JSONPath' : '正则捕获组'
 })
 type Action = Extract<FlowNode, { retry?: unknown }>
 // 条件节点只有「是/否」出口且运行期不会失败,不提供重试配置(该 computed 仅服务「失败后重试」区块)。
@@ -197,8 +146,8 @@ const scheduleModeOptions = [
   { value: 'weekly', label: '每周' }
 ]
 const dataModeOptions = [
-  { value: 'json', label: 'JSON' },
-  { value: 'mapping', label: '字段映射' }
+  { value: 'mapping', label: '字段映射' },
+  { value: 'json', label: 'JSON' }
 ]
 const conversionOptions = Object.entries(conversions).map(([value, label]) => ({ value, label }))
 const watchTargetOptions = [
@@ -348,6 +297,70 @@ async function pickPath(): Promise<void> {
   }
 }
 
+function setDataMode(mode: 'json' | 'mapping'): void {
+  const node = props.node
+  if (node.type !== 'data') return
+  if (mode === 'mapping') {
+    if (node.mapping) return
+    let mapping: NonNullable<Extract<FlowNode, { type: 'data' }>['mapping']> = [{ key: '', value: '', convert: 'keep' }]
+    try {
+      const parsed: unknown = JSON.parse(node.value)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const entries = Object.entries(parsed)
+        if (entries.length) {
+          mapping = entries.map(([key, item]) => ({
+            key,
+            value: typeof item === 'string' ? item : JSON.stringify(item),
+            convert:
+              typeof item === 'number'
+                ? 'number'
+                : typeof item === 'boolean'
+                  ? 'boolean'
+                  : typeof item === 'string'
+                    ? 'keep'
+                    : 'text'
+          }))
+        }
+      }
+    } catch {
+      /* 非法 JSON 时保持默认空行 */
+    }
+    change(node, { mapping })
+    return
+  }
+  if (!node.mapping) return
+  let value = node.value
+  const trimmed = value.trim()
+  if ((!trimmed || trimmed === '{}' || trimmed === 'null') && node.mapping.some((field) => field.key.trim())) {
+    const object = Object.fromEntries(
+      node.mapping.filter((field) => field.key.trim()).map((field) => [field.key.trim(), field.value])
+    )
+    value = JSON.stringify(object, null, 2)
+  }
+  change(node, { mapping: undefined, value })
+}
+
+function formatDataJson(): void {
+  const node = props.node
+  if (node.type !== 'data' || node.mapping) return
+  try {
+    change(node, { value: JSON.stringify(JSON.parse(node.value), null, 2) })
+  } catch {
+    toast.add({ title: 'JSON 格式无效，无法格式化', color: 'error' })
+  }
+}
+
+function toggleExtractModeVariable(): void {
+  const node = props.node
+  if (node.type !== 'extract') return
+  if (extractModeVariable.value) {
+    extractModeVariable.value = false
+    if (node.mode !== 'text' && node.mode !== 'json') change(node, { mode: 'text' })
+  } else {
+    extractModeVariable.value = true
+  }
+}
+
 function updateMapping(
   index: number,
   patch: Partial<NonNullable<Extract<FlowNode, { type: 'data' }>['mapping']>[number]>
@@ -380,61 +393,9 @@ function selectWorkflow(id: string): void {
   }
 }
 
-function selectIteration(value: string): void {
-  const node = props.node
-  if (node.type !== 'parallel' || value === selectedIteration.value) return
-  const [kind, key] = value.split(':')
-  if (kind === 'workflow') {
-    const target = lookup(key)
-    if (!target) return
-    const args = Object.fromEntries((inputOf(target)?.fields ?? []).map(({ key }) => [key, `@{${batchScope}.item}`]))
-    change(node, { workflowId: undefined, target: { kind: 'workflow', workflowId: key, args } })
-  } else if (kind === 'component') {
-    const component = componentOptions.value.find(({ id }) => id === key)
-    if (!component) return
-    const config = copy(component.config)
-    mapNodeTemplates(config, (value) =>
-      replaceFieldRefs(value, (path, expression) =>
-        path === `${batchScope}.item` || path.startsWith(`${batchScope}.item.`) ? expression : ''
-      )
-    )
-    change(node, { workflowId: undefined, target: { kind: 'node', componentId: key, name: component.name, config } })
-  } else {
-    const type = parallelActionTypes.find((type) => type === key)
-    if (!type) return
-    const config = asParallelAction(nodeConfig(createNode(type, node.id, 0, 0)))
-    if (config) change(node, { workflowId: undefined, target: { kind: 'node', config } })
-  }
-}
-
-function updateIterationAction(updated: FlowNode): void {
-  const node = props.node
-  if (node.type !== 'parallel' || node.target?.kind !== 'node') return
-  const config = asParallelAction(nodeConfig(updated))
-  if (config) change(node, { target: { ...node.target, config } })
-}
-
 function selectCallEntry(entryNodeId?: string): void {
   const node = props.node
   if (node.type === 'call') change(node, { entryNodeId })
-  if (node.type === 'parallel' && node.target?.kind === 'workflow') {
-    change(node, { target: { ...node.target, entryNodeId } })
-  }
-}
-
-function updateIterationArg(key: string, value: string): void {
-  const node = props.node
-  const reference = workflowReference(node)
-  if (node.type !== 'parallel' || !reference) return
-  change(node, {
-    workflowId: undefined,
-    target: {
-      kind: 'workflow',
-      workflowId: reference.workflowId,
-      entryNodeId: reference.entryNodeId,
-      args: { ...iterationArgs.value, [key]: value }
-    }
-  })
 }
 
 function setInputField(index: number, patch: Partial<Extract<FlowNode, { type: 'input' }>['fields'][number]>): void {
@@ -458,26 +419,6 @@ function newOutputKey(fields: Record<string, string>): string {
   let index = Object.keys(fields).length + 1
   while (Object.hasOwn(fields, `field${index}`)) index++
   return `field${index}`
-}
-
-function setBatchFields(value: string): void {
-  const node = props.node
-  if (node.type !== 'extract' || !node.batch) return
-  try {
-    const fields: unknown = JSON.parse(value)
-    if (
-      !fields ||
-      typeof fields !== 'object' ||
-      Array.isArray(fields) ||
-      Object.values(fields).some((item) => typeof item !== 'string')
-    )
-      throw new Error('无效字段映射')
-    change(node, {
-      batch: { ...node.batch, fields: Object.keys(fields).length ? (fields as Record<string, string>) : undefined }
-    })
-  } catch {
-    toast.add({ title: '批量输出映射需要 JSON 对象，字段值为字符串', color: 'error' })
-  }
 }
 </script>
 
@@ -596,7 +537,7 @@ function setBatchFields(value: string): void {
         />
       </div>
     </template>
-    <template v-if="node.type === 'parallel' || node.type === 'vote'">
+    <template v-if="node.type === 'parallel'">
       <label for="array-items">输入数组</label>
       <VariableInput
         id="array-items"
@@ -607,54 +548,59 @@ function setBatchFields(value: string): void {
         @update:model-value="change(node, { items: $event })"
       />
     </template>
-    <template v-if="node.type === 'parallel'">
-      <label for="iteration-target">遍历目标</label>
-      <select
-        id="iteration-target"
-        class="full-width rounded-md bg-default px-2.5 py-1.5 text-sm text-highlighted ring-1 ring-inset ring-accented disabled:opacity-75"
-        :value="selectedIteration ?? ''"
-        :disabled="readonly"
-        @change="selectIteration(($event.target as HTMLSelectElement).value)"
-      >
-        <option value="" disabled />
-        <option v-for="option in iterationOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
-      </select>
-      <RouterLink v-if="callTarget" :to="{ name: 'editor', params: { id: callTarget.id } }" class="text-link"
-        >查看工作流</RouterLink
-      >
-      <div v-for="field in callTarget ? inputOf(callTarget)?.fields : []" :key="field.key" class="fields">
-        <label :for="'iteration-' + field.key"
-          >{{ field.key }}（{{ typeOptions.find(({ value }) => value === field.type)?.label }}）</label
-        >
-        <VariableInput
-          :id="'iteration-' + field.key"
-          :label="field.key"
-          :model-value="iterationArgs[field.key] ?? 'null'"
-          :fields="batchFields"
-          :readonly="readonly"
-          @update:model-value="updateIterationArg(field.key, $event)"
-        />
-      </div>
-      <fieldset v-if="iterationAction" class="site-config">
-        <legend>{{ nodeNames[iterationAction.type] }}</legend>
-        <NodeConfig
-          :key="selectedIteration"
-          :node="iterationAction"
-          :graph="graph"
-          :readonly="readonly"
-          :scoped-fields="batchFields"
-          @change="updateIterationAction"
-        />
-      </fieldset>
+    <template v-if="node.type === 'collect'">
+      <label for="collect-value">汇总值</label>
+      <VariableInput
+        id="collect-value"
+        label="汇总值"
+        :model-value="node.value"
+        :fields="variableFields"
+        :readonly="readonly"
+        @update:model-value="change(node, { value: $event })"
+      />
     </template>
     <template v-if="node.type === 'vote'">
-      <label for="vote-field">计票字段</label>
-      <UInput
-        id="vote-field"
-        :model-value="node.field"
-        :disabled="readonly"
-        @update:model-value="change(node, { field: String($event) })"
-      />
+      <template v-if="inParallelCollector">
+        <label for="vote-value">计票值</label>
+        <VariableInput
+          id="vote-value"
+          label="计票值"
+          :model-value="node.value ?? ''"
+          :fields="variableFields"
+          :readonly="readonly"
+          @update:model-value="change(node, { value: $event })"
+        />
+      </template>
+      <template v-else>
+        <label for="array-items">输入数组</label>
+        <VariableInput
+          id="array-items"
+          label="输入数组"
+          :model-value="node.items"
+          :fields="variableFields"
+          :readonly="readonly"
+          @update:model-value="change(node, { items: $event })"
+        />
+        <label for="vote-field">计票字段</label>
+        <UInput
+          id="vote-field"
+          :model-value="node.field"
+          :disabled="readonly"
+          @update:model-value="change(node, { field: String($event) })"
+        />
+        <div v-if="!readonly && voteFieldSuggestions.length" class="field-chips">
+          <UButton
+            v-for="key in voteFieldSuggestions"
+            :key="key"
+            size="xs"
+            :color="node.field === key ? 'primary' : 'neutral'"
+            :variant="node.field === key ? 'soft' : 'outline'"
+            @click="change(node, { field: key })"
+          >
+            {{ key }}
+          </UButton>
+        </div>
+      </template>
     </template>
     <template v-if="node.type === 'extract' || node.type === 'valueChange'">
       <label for="source-value">输入值</label>
@@ -662,61 +608,50 @@ function setBatchFields(value: string): void {
         id="source-value"
         label="输入值"
         :model-value="node.value"
-        :fields="node.type === 'extract' && node.batch ? batchFields : variableFields"
+        :fields="variableFields"
         :readonly="readonly"
         @update:model-value="change(node, { value: $event })"
       />
     </template>
     <template v-if="node.type === 'extract'">
-      <USwitch
-        label="批量提取"
-        :model-value="Boolean(node.batch)"
-        :disabled="readonly"
-        @update:model-value="change(node, { batch: $event ? { items: '[]' } : undefined })"
-      />
-      <template v-if="node.batch">
-        <label for="extract-items">输入数组</label>
-        <VariableInput
-          id="extract-items"
-          label="输入数组"
-          :model-value="node.batch.items"
-          :fields="variableFields"
-          :readonly="readonly"
-          @update:model-value="change(node, { batch: { ...node.batch, items: $event } })"
-        />
-        <label for="extract-fields">批量输出映射</label>
-        <UTextarea
-          id="extract-fields"
-          :model-value="JSON.stringify(node.batch.fields ?? {}, null, 2)"
-          :readonly="readonly"
-          @change="setBatchFields(($event.target as HTMLTextAreaElement).value)"
-        />
-      </template>
-      <label for="extract-mode">提取模式</label>
+      <div class="section-row">
+        <label for="extract-mode">提取模式</label>
+        <UButton v-if="!readonly" size="xs" color="neutral" variant="ghost" @click="toggleExtractModeVariable">
+          {{ extractModeVariable ? '固定选项' : '引用变量' }}
+        </UButton>
+      </div>
       <VariableInput
+        v-if="extractModeVariable"
         id="extract-mode"
         label="提取模式"
         :model-value="node.mode"
-        :fields="node.batch ? batchFields : variableFields"
+        :fields="variableFields"
         :readonly="readonly"
         @update:model-value="change(node, { mode: $event })"
       />
-      <label for="extract-selector">JSONPath 或正则捕获组</label>
+      <USelect
+        v-else
+        id="extract-mode"
+        class="full-width"
+        :items="extractModeOptions"
+        :model-value="node.mode === 'json' ? 'json' : 'text'"
+        :disabled="readonly"
+        @update:model-value="change(node, { mode: String($event) })"
+      />
+      <label for="extract-selector">{{ extractSelectorLabel }}</label>
       <VariableInput
         id="extract-selector"
-        label="JSONPath 或正则捕获组"
+        :label="extractSelectorLabel"
         :model-value="node.selector"
-        :fields="node.batch ? batchFields : variableFields"
+        :fields="variableFields"
         :readonly="readonly"
         @update:model-value="change(node, { selector: $event })"
       />
       <label for="extract-check">校验</label>
       <USelect
         id="extract-check"
-        :items="[
-          { label: '无', value: 'none' },
-          { label: 'IPv4', value: 'ipv4' }
-        ]"
+        class="full-width"
+        :items="extractCheckOptions"
         :model-value="node.check"
         :disabled="readonly"
         @update:model-value="change(node, { check: $event as 'none' | 'ipv4' })"
@@ -788,7 +723,7 @@ function setBatchFields(value: string): void {
         :model-value="node.mapping ? 'mapping' : 'json'"
         :items="dataModeOptions"
         :disabled="readonly"
-        @update:model-value="change(node, { mapping: $event === 'mapping' ? [] : undefined })"
+        @update:model-value="setDataMode($event as 'json' | 'mapping')"
       />
       <template v-if="node.mapping">
         <div v-for="(field, index) in node.mapping" :key="index" class="site-config">
@@ -836,18 +771,21 @@ function setBatchFields(value: string): void {
         >
       </template>
       <template v-else>
-        <label for="data-value">JSON 值</label>
         <VariableInput
           id="data-value"
           label="JSON 值"
           :fields="variableFields"
           :model-value="node.value"
-          :rows="4"
+          :rows="6"
           :maxlength="32000"
           class="code-input"
           :readonly="readonly"
+          expandable
           @update:model-value="change(node, { value: $event })"
         />
+        <div v-if="!readonly" class="actions">
+          <UButton size="xs" color="neutral" variant="outline" @click="formatDataJson">格式化 JSON</UButton>
+        </div>
       </template>
     </template>
     <template v-if="node.type === 'notification'">
@@ -1257,5 +1195,14 @@ function setBatchFields(value: string): void {
         />
       </template>
     </template>
+    <div v-if="nodeOutputs.length" class="node-outputs">
+      <h3>输出字段</h3>
+      <div class="node-output-list">
+        <div v-for="field in nodeOutputs" :key="field.key" class="node-output-item">
+          <span>{{ field.label }}</span>
+          <code>{{ field.key }}</code>
+        </div>
+      </div>
+    </div>
   </div>
 </template>

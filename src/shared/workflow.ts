@@ -65,8 +65,7 @@ const fieldName = z.string().regex(/^[\w-]{1,80}$/)
 const fields = z.array(z.strictObject({ key: fieldName, type: z.enum(parameterTypes) })).max(50)
 const expressions = z.record(fieldName, z.string().max(32000)).refine((value) => Object.keys(value).length <= 50)
 const expression = z.string().max(32000)
-export const batchScope = 'batch'
-const baseNodeConfigs = [
+const nodeConfigs = [
   z.strictObject({ type: z.literal('manual') }),
   z.strictObject({ type: z.literal('interval'), seconds, clock: clock.optional() }),
   z.strictObject({
@@ -121,7 +120,6 @@ const baseNodeConfigs = [
     url: z.string().max(4000),
     headers,
     body: z.string().max(32000),
-    items: expression.optional(),
     timeoutMs: z.number().int().min(1).max(60000).optional(),
     noStore: z.boolean().optional(),
     ...actions
@@ -145,15 +143,30 @@ const baseNodeConfigs = [
     ...actions
   }),
   z.strictObject({
+    type: z.literal('parallel'),
+    items: expression,
+    ...actions
+  }),
+  z.strictObject({
     type: z.literal('extract'),
     value: expression,
     mode: expression,
     selector: expression,
     check: z.enum(['none', 'ipv4']),
-    batch: z.strictObject({ items: expression, fields: expressions.optional() }).optional(),
     ...actions
   }),
-  z.strictObject({ type: z.literal('vote'), items: expression, field: z.string().max(200), ...actions }),
+  z.strictObject({
+    type: z.literal('vote'),
+    items: expression,
+    field: z.string().max(200),
+    value: expression.optional(),
+    ...actions
+  }),
+  z.strictObject({
+    type: z.literal('collect'),
+    value: expression,
+    ...actions
+  }),
   z.strictObject({ type: z.literal('valueChange'), value: expression, ...actions })
 ] as const
 const [
@@ -174,39 +187,12 @@ const [
   input,
   output,
   call,
+  parallel,
   extract,
   vote,
+  collect,
   valueChange
-] = baseNodeConfigs
-const parallelActionSchema = z.discriminatedUnion('type', [
-  delay,
-  data,
-  notification,
-  http.omit({ items: true }),
-  fileRead,
-  fileWrite,
-  llm,
-  extract.omit({ batch: true }),
-  vote
-])
-const parallel = z.strictObject({
-  type: z.literal('parallel'),
-  items: expression,
-  ...actions,
-  workflowId: id.or(z.literal('')).optional(),
-  target: z
-    .discriminatedUnion('kind', [
-      z.strictObject({ kind: z.literal('workflow'), workflowId: id, entryNodeId: id.optional(), args: expressions }),
-      z.strictObject({
-        kind: z.literal('node'),
-        config: parallelActionSchema,
-        componentId: id.optional(),
-        name: name.optional()
-      })
-    ])
-    .optional()
-})
-const nodeConfigs = [...baseNodeConfigs, parallel] as const
+] = nodeConfigs
 export const nodeSchema = z.discriminatedUnion('type', [
   manual.extend(nodeBase),
   interval.extend(nodeBase),
@@ -228,6 +214,7 @@ export const nodeSchema = z.discriminatedUnion('type', [
   parallel.extend(nodeBase),
   extract.extend(nodeBase),
   vote.extend(nodeBase),
+  collect.extend(nodeBase),
   valueChange.extend(nodeBase)
 ])
 const componentInputSchema = z.strictObject({ name, config: z.discriminatedUnion('type', nodeConfigs) })
@@ -249,8 +236,6 @@ export const workflowSchema = graphSchema.extend({
 export type Graph = z.infer<typeof graphSchema>
 export type Workflow = z.infer<typeof workflowSchema>
 export type FlowNode = z.infer<typeof nodeSchema>
-export type ParallelAction = z.infer<typeof parallelActionSchema>
-export const parallelActionTypes = parallelActionSchema.options.map((schema) => schema.shape.type.value)
 export type TriggerNode = Extract<FlowNode, { type: 'manual' | 'interval' | 'fileWatch' | 'system' }>
 export type ChangeNode = Extract<FlowNode, { type: 'ip' | 'httpPoll' | 'valueChange' }>
 export type ComponentInput = z.infer<typeof componentInputSchema>
@@ -259,42 +244,15 @@ export type FlowEdge = z.infer<typeof edgeSchema>
 export type SiteConfig = z.infer<typeof siteConfig>
 export type SiteId = z.infer<typeof siteId>
 
-export function asParallelAction(config: ComponentInput['config']): ParallelAction | undefined {
-  const result = parallelActionSchema.safeParse(config)
-  return result.success ? result.data : undefined
-}
-
 export function workflowReference(
   node: FlowNode
 ): { workflowId: string; entryNodeId?: string; args?: Record<string, string> } | undefined {
   if (node.type === 'call') return node
-  if (node.type !== 'parallel') return
-  if (node.target?.kind === 'workflow') return node.target
-  if (!node.target && node.workflowId !== undefined) return { workflowId: node.workflowId }
 }
 
 export function nodeConfig(node: FlowNode): ComponentInput['config'] {
   const { id: _id, x: _x, y: _y, name: _name, ...config } = node
   return config
-}
-
-export function upgradeBatchHttp(
-  config: ComponentInput['config']
-): Extract<ComponentInput['config'], { type: 'parallel' }> | undefined {
-  if (config.type !== 'http' || config.items === undefined) return
-  const { items, retry, ...request } = config
-  return { type: 'parallel', items, retry, target: { kind: 'node', config: request } }
-}
-
-export function upgradeBatchNodes(graph: Graph): boolean {
-  let changed = false
-  graph.nodes = graph.nodes.map((node) => {
-    if (node.type !== 'http' || node.items === undefined) return node
-    const config = upgradeBatchHttp(nodeConfig(node))!
-    changed = true
-    return { ...config, id: node.id, x: node.x, y: node.y, name: node.name }
-  })
-  return changed
 }
 
 export function createSiteConfig(id: SiteId, mode?: SiteConfig['mode']): SiteConfig {
@@ -324,6 +282,7 @@ export const nodeNames = {
   parallel: '并行遍历',
   extract: '提取数据',
   vote: '计票',
+  collect: '汇总结果',
   valueChange: '值变化'
 } satisfies Record<FlowNode['type'], string>
 
@@ -357,7 +316,7 @@ export function createNode(type: FlowNode['type'], id: string, x: number, y: num
     case 'delay':
       return { ...base, type, seconds: 5 }
     case 'data':
-      return { ...base, type, value: 'null' }
+      return { ...base, type, value: '{}', mapping: [{ key: '', value: '', convert: 'keep' }] }
     case 'notification':
       return { ...base, type, title: '', body: '' }
     case 'fileRead':
@@ -378,6 +337,8 @@ export function createNode(type: FlowNode['type'], id: string, x: number, y: num
       return { ...base, type, value: 'null', mode: 'text', selector: '', check: 'none' }
     case 'vote':
       return { ...base, type, items: '[]', field: '' }
+    case 'collect':
+      return { ...base, type, value: 'null' }
     case 'valueChange':
       return { ...base, type, value: 'null' }
   }
@@ -493,7 +454,6 @@ export function mapNodeTemplates(node: NodeComponent['config'], map: (value: str
       node.url = map(node.url)
       for (const header of node.headers) header.value = map(header.value)
       node.body = map(node.body)
-      if (node.items !== undefined) node.items = map(node.items)
       break
     case 'call':
       node.args = Object.fromEntries(Object.entries(node.args).map(([key, value]) => [key, map(value)]))
@@ -503,25 +463,18 @@ export function mapNodeTemplates(node: NodeComponent['config'], map: (value: str
       break
     case 'parallel':
       node.items = map(node.items)
-      if (node.target?.kind === 'node') mapNodeTemplates(node.target.config, map)
-      if (node.target?.kind === 'workflow') {
-        node.target.args = Object.fromEntries(Object.entries(node.target.args).map(([key, value]) => [key, map(value)]))
-      }
       break
     case 'vote':
       node.items = map(node.items)
+      if (node.value !== undefined) node.value = map(node.value)
+      break
+    case 'collect':
+      node.value = map(node.value)
       break
     case 'extract':
       node.value = map(node.value)
       node.mode = map(node.mode)
       node.selector = map(node.selector)
-      if (node.batch) {
-        node.batch.items = map(node.batch.items)
-        if (node.batch.fields)
-          node.batch.fields = Object.fromEntries(
-            Object.entries(node.batch.fields).map(([key, value]) => [key, map(value)])
-          )
-      }
       break
     case 'valueChange':
       node.value = map(node.value)
@@ -535,13 +488,7 @@ export function instantiateComponent(component: NodeComponent, id: string, x: nu
     node.field = ''
     for (const rule of node.group?.rules ?? []) rule.field = ''
   }
-  const batch =
-    node.type === 'parallel' ||
-    (node.type === 'http' && node.items !== undefined) ||
-    (node.type === 'extract' && node.batch)
-  mapNodeTemplates(node, (value) =>
-    replaceFieldRefs(value, (path, expression) => (batch && path.startsWith(`${batchScope}.`) ? expression : ''))
-  )
+  mapNodeTemplates(node, (value) => replaceFieldRefs(value, () => ''))
   return node
 }
 
@@ -565,7 +512,91 @@ export function graphTopology(graph: Graph) {
   return { ordered, incoming }
 }
 
-function commonParentIds(incoming: ReadonlyMap<string, string[]>, nodeId: string): Set<string> {
+export type ParallelScopes = {
+  bodyOf: Map<string, string>
+  collectorOf: Map<string, string>
+  collectorByParallel: Map<string, string>
+  connectionError?: string
+  error?: string
+}
+
+export function analyzeParallelScopes(graph: Graph): ParallelScopes {
+  const nodes = new Map(graph.nodes.map((node) => [node.id, node]))
+  const outgoing = new Map<string, FlowEdge[]>()
+  for (const edge of graph.edges) {
+    if (!nodes.has(edge.from) || !nodes.has(edge.to)) continue
+    const list = outgoing.get(edge.from)
+    if (list) list.push(edge)
+    else outgoing.set(edge.from, [edge])
+  }
+  const bodyOf = new Map<string, string>()
+  const collectorOf = new Map<string, string>()
+  const collectorByParallel = new Map<string, string>()
+  let connectionError: string | undefined
+
+  for (const node of graph.nodes) {
+    if (node.type !== 'parallel') continue
+    const seen = new Set<string>()
+    const queue = (outgoing.get(node.id) ?? []).filter((edge) => edge.port === 'next').map((edge) => edge.to)
+    for (const id of queue) {
+      if (seen.has(id)) continue
+      seen.add(id)
+      const current = nodes.get(id)
+      if (!current) continue
+      if (current.type === 'parallel') {
+        connectionError ??= '并行遍历内不支持嵌套并行遍历'
+        continue
+      }
+      if (current.type === 'output') {
+        connectionError ??= '并行遍历内的结果需先经过汇总或计票，再连接到输出节点'
+        continue
+      }
+      if (current.type === 'vote' || current.type === 'collect') {
+        const existingParallel = collectorOf.get(id)
+        if (existingParallel && existingParallel !== node.id) {
+          connectionError ??= '汇总或计票节点只能承接一个并行遍历'
+          continue
+        }
+        const existingCollector = collectorByParallel.get(node.id)
+        if (existingCollector && existingCollector !== id) {
+          connectionError ??= '同一并行遍历只能连接一个汇总或计票节点'
+          continue
+        }
+        collectorOf.set(id, node.id)
+        collectorByParallel.set(node.id, id)
+        continue
+      }
+      const existingOwner = bodyOf.get(id)
+      if (existingOwner && existingOwner !== node.id) {
+        connectionError ??= '并行遍历分支不能与另一个并行遍历汇合'
+        continue
+      }
+      bodyOf.set(id, node.id)
+      for (const edge of outgoing.get(id) ?? []) queue.push(edge.to)
+    }
+  }
+
+  for (const edge of graph.edges) {
+    const targetOwner = bodyOf.get(edge.to) ?? collectorOf.get(edge.to)
+    if (!targetOwner) continue
+    const sourceInSameScope =
+      (edge.from === targetOwner && edge.port === 'next') || bodyOf.get(edge.from) === targetOwner
+    if (!sourceInSameScope) connectionError ??= '并行遍历内部节点不能直接接收外部连线'
+  }
+  let error = connectionError
+  for (const node of graph.nodes) {
+    if (node.type === 'collect' && !collectorOf.has(node.id)) {
+      error ??= '汇总结果节点需连接在并行遍历下游'
+    }
+  }
+  return { bodyOf, collectorOf, collectorByParallel, connectionError, error }
+}
+
+function commonParentIds(
+  incoming: ReadonlyMap<string, string[]>,
+  nodeId: string,
+  collectorOf?: ReadonlyMap<string, string>
+): Set<string> {
   const parents = new Set<string>()
   let current = nodeId
   // 汇合处的上游路径来自不同入口，因此没有每次都执行的上游节点。
@@ -573,13 +604,17 @@ function commonParentIds(incoming: ReadonlyMap<string, string[]>, nodeId: string
     const [parent] = incoming.get(current)!
     if (parent === nodeId || parents.has(parent)) break
     parents.add(parent)
-    current = parent
+    // 汇聚节点之后的下游不能引用遍历体内部的逐项临时输出，直接跳回该并行遍历之前继续追溯外层上游。
+    const parallelId = collectorOf?.get(parent)
+    current = parallelId ?? parent
   }
   return parents
 }
 
 export function parentsOf(graph: Graph, nodeId: string): FlowNode[] {
-  const ids = commonParentIds(graphTopology(graph).incoming, nodeId)
+  const { incoming } = graphTopology(graph)
+  const { collectorOf } = analyzeParallelScopes(graph)
+  const ids = commonParentIds(incoming, nodeId, collectorOf)
   const nodes = new Map(graph.nodes.map((node) => [node.id, node]))
   return [...ids].map((id) => nodes.get(id)!)
 }
@@ -658,6 +693,7 @@ export function validateConnections(graph: Graph): string | undefined {
     }
     roots.set(id, reachableFrom)
   }
+  return analyzeParallelScopes(graph).connectionError
 }
 
 export function validateWorkflow(graph: Graph): string | undefined {
@@ -674,71 +710,48 @@ export function validateWorkflow(graph: Graph): string | undefined {
     return '输入字段名称不能重复'
   const connected = new Set(graph.edges.map(({ from }) => from))
   if (entries.some((entry) => isEntry(entry) && !connected.has(entry.id))) return '请为每个入口连接至少一个处理节点'
+  const scopes = analyzeParallelScopes(graph)
+  if (scopes.error) return scopes.error
   for (const node of graph.nodes) {
-    const parents = commonParentIds(topology.incoming, node.id)
+    const parents = commonParentIds(topology.incoming, node.id, scopes.collectorOf)
     const validRef = (field: string) => fieldSyntax.test(field) && parents.has(field.split('.')[0])
-    const validBatchRef = (field: string) =>
-      (fieldSyntax.test(field) && (field === `${batchScope}.item` || field.startsWith(`${batchScope}.item.`))) ||
-      validRef(field)
-    const error = validateNodeConfig(node, validRef, validBatchRef)
+    const error = validateNodeConfig(node, validRef, scopes.collectorOf.has(node.id))
     if (error) return error
   }
 
   function validateNodeConfig(
     node: ComponentInput['config'],
     validRef: (field: string) => boolean,
-    validBatchRef: (field: string) => boolean
+    inParallelCollector: boolean
   ): string | undefined {
     if (node.type === 'call' && !node.workflowId) return '请选择子工作流'
-    if (node.type === 'parallel') {
-      if (!node.target && !node.workflowId) return '请选择并行遍历目标'
-      if (node.target?.kind === 'node') {
-        const error = validateNodeConfig(node.target.config, validBatchRef, validBatchRef)
-        if (error) return error
-      }
-    }
     const expressions =
       node.type === 'call'
         ? Object.values(node.args)
         : node.type === 'output'
           ? Object.values(node.fields)
-          : node.type === 'parallel' || node.type === 'vote'
+          : node.type === 'parallel'
             ? [node.items]
-            : node.type === 'extract'
-              ? [node.batch?.items ?? node.value]
-              : node.type === 'http' && node.items !== undefined
-                ? [node.items]
-                : node.type === 'valueChange'
-                  ? [node.value]
-                  : []
-    const bindings = node.type === 'parallel' && node.target?.kind === 'workflow' ? Object.values(node.target.args) : []
-    for (const [values, scoped] of [
-      [expressions, validRef],
-      [bindings, validBatchRef]
-    ] as const) {
-      for (const expression of values) {
-        if (fieldRefs(expression).some((field) => !scoped(field))) return '只能引用当前路径的上游字段或当前项'
-        try {
-          if (!exactFieldRef(expression)) JSON.parse(expression)
-        } catch {
-          return '请输入 JSON 值或选择上游字段'
-        }
-      }
-    }
-    if (node.type === 'extract') {
-      const scoped = node.batch ? validBatchRef : validRef
-      if ([node.mode, node.selector, node.value].flatMap(fieldRefs).some((field) => !scoped(field)))
-        return '提取配置只能引用当前路径的上游字段或当前项'
+            : node.type === 'vote'
+              ? [inParallelCollector ? (node.value ?? '') : node.items]
+              : node.type === 'collect' || node.type === 'extract' || node.type === 'valueChange'
+                ? [node.value]
+                : []
+    for (const expression of expressions) {
+      if (fieldRefs(expression).some((field) => !validRef(field))) return '只能引用当前路径的上游字段'
       try {
-        if (!exactFieldRef(node.value)) JSON.parse(node.value)
-        for (const expression of Object.values(node.batch?.fields ?? {})) {
-          if (fieldRefs(expression).some((field) => field !== `${batchScope}.value` && !scoped(field)))
-            return '批量提取输出只能引用上游字段、当前项或提取值'
-          if (!exactFieldRef(expression)) JSON.parse(expression)
-        }
+        if (!exactFieldRef(expression)) JSON.parse(expression)
       } catch {
         return '请输入 JSON 值或选择上游字段'
       }
+    }
+    if (node.type === 'extract') {
+      if ([node.mode, node.selector].flatMap(fieldRefs).some((field) => !validRef(field)))
+        return '提取配置只能引用当前路径的上游字段'
+      if (node.mode !== 'text' && node.mode !== 'json' && !exactFieldRef(node.mode))
+        return '提取模式需选择文本、JSON 或上游字段'
+      if (node.mode === 'json' && !fieldRefs(node.selector).length && !node.selector.trim().startsWith('$'))
+        return 'JSONPath 必须以 $ 开头'
     }
     if (node.type === 'ip') {
       if (!node.sites.length || new Set(node.sites.map((site) => site.id)).size !== node.sites.length)
@@ -796,8 +809,7 @@ export function validateWorkflow(graph: Graph): string | undefined {
     }
     if (node.type === 'http') {
       const placeholders = [node.url, node.body, ...node.headers.map((header) => header.value)]
-      const scoped = node.items === undefined ? validRef : validBatchRef
-      if (placeholders.flatMap(fieldRefs).some((field) => !scoped(field))) return 'HTTP 节点只能引用上游字段或当前项'
+      if (placeholders.flatMap(fieldRefs).some((field) => !validRef(field))) return 'HTTP 节点只能引用上游字段'
       try {
         if (!exactFieldRef(node.url)) parseHttpUrl(node.url.replace(templateField, 'placeholder'))
         new Headers(node.headers.map(({ name, value }): [string, string] => [name, value]))
@@ -818,9 +830,24 @@ export function validateWorkflow(graph: Graph): string | undefined {
   }
 }
 
+export function inferArrayItemKeys(graph: Graph, nodeId: string, expression: string): string[] {
+  const source = parentsOf(graph, nodeId).find((item) => exactFieldRef(expression) === `${item.id}.value`)
+  const literal = source?.type === 'data' && !source.mapping ? source.value : expression
+  try {
+    const values: unknown = JSON.parse(literal)
+    const example =
+      Array.isArray(values) && values.find((value) => value && typeof value === 'object' && !Array.isArray(value))
+    if (example) return Object.keys(example).filter((key) => /^[\w-]+$/.test(key))
+  } catch {
+    // 运行时生成的数组不阻塞静态字段推导。
+  }
+  return []
+}
+
 export function outputFields(
   node: FlowNode,
-  lookup?: (id: string) => Graph | undefined
+  lookup?: (id: string) => Graph | undefined,
+  graph?: Graph
 ): { key: string; label: string }[] {
   switch (node.type) {
     case 'input':
@@ -829,15 +856,27 @@ export function outputFields(
       const target = lookup?.(node.workflowId)
       return Object.keys((target && outputOf(target)?.fields) ?? {}).map((key) => ({ key, label: key }))
     }
-    case 'parallel':
-      return [{ key: 'results', label: '遍历结果' }]
+    case 'parallel': {
+      const base = [
+        { key: 'item', label: '当前项' },
+        { key: 'index', label: '序号' }
+      ]
+      const keys = graph ? inferArrayItemKeys(graph, node.id, node.items) : []
+      return [...base, ...keys.map((key) => ({ key: `item.${key}`, label: `当前项 · ${key}` }))]
+    }
     case 'extract':
-      return node.batch ? [{ key: 'results', label: '批量提取结果' }] : [{ key: 'value', label: '提取值' }]
+      return [{ key: 'value', label: '提取值' }]
     case 'vote':
       return [
         { key: 'winner', label: '最高票值' },
         { key: 'winnerVotes', label: '最高票数' },
-        { key: 'votes', label: '票数统计' }
+        { key: 'votes', label: '票数统计' },
+        { key: 'results', label: '各项结果' }
+      ]
+    case 'collect':
+      return [
+        { key: 'values', label: '成功结果列表' },
+        { key: 'results', label: '全部结果明细' }
       ]
     case 'valueChange':
       return [
@@ -866,7 +905,6 @@ export function outputFields(
     case 'condition':
       return [{ key: 'matched', label: '条件是否满足' }]
     case 'http':
-      if (node.items !== undefined) return [{ key: 'results', label: '批量请求结果' }]
       return [
         { key: 'status', label: 'HTTP 状态码' },
         { key: 'body', label: '响应内容' },
@@ -908,8 +946,31 @@ export function outputFields(
       return [{ key: 'value', label: '模型输出' }]
     case 'delay':
       return [{ key: 'seconds', label: '等待秒数' }]
-    case 'data':
-      return [{ key: 'value', label: '数据值' }]
+    case 'data': {
+      const fields = [{ key: 'value', label: '数据值' }]
+      if (node.mapping) {
+        const seen = new Set<string>()
+        for (const item of node.mapping) {
+          const key = item.key.trim()
+          if (key && /^[\w-]+$/.test(key) && !seen.has(key)) {
+            seen.add(key)
+            fields.push({ key: `value.${key}`, label: `数据值 · ${key}` })
+          }
+        }
+        return fields
+      }
+      try {
+        const parsed: unknown = JSON.parse(node.value)
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          for (const key of Object.keys(parsed).filter((item) => /^[\w-]+$/.test(item))) {
+            fields.push({ key: `value.${key}`, label: `数据值 · ${key}` })
+          }
+        }
+      } catch {
+        // 未完成编辑的 JSON 不影响默认字段展示。
+      }
+      return fields
+    }
     case 'notification':
       return [{ key: 'sent', label: '通知是否已发送' }]
     default:

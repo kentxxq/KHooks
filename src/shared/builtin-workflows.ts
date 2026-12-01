@@ -21,26 +21,20 @@ export function createPublicIpQuery(configs: SiteConfig[]): Workflow {
     return { id, url, mode, selector: mode === 'json' ? path : 'ipPattern' in site ? site.ipPattern.source : '' }
   })
   return chain(publicIpWorkflowId, '查询公网 IP', [
-    { id: 'sites', type: 'data', x: 0, y: 0, name: 'IP 站点', value: JSON.stringify(providers) },
+    { id: 'sites', type: 'data', x: 0, y: 0, name: 'IP 站点', value: JSON.stringify(providers, null, 2) },
+    { id: 'loop', type: 'parallel', x: 0, y: 0, name: '并行查询站点', items: '@{sites.value}' },
     {
       id: 'request',
-      type: 'parallel',
+      type: 'http',
       x: 0,
       y: 0,
-      name: '并行查询站点',
-      items: '@{sites.value}',
-      target: {
-        kind: 'node',
-        config: {
-          type: 'http',
-          method: 'GET',
-          url: '@{batch.item.url}',
-          body: '',
-          headers: [],
-          timeoutMs: 5000,
-          noStore: true
-        }
-      }
+      name: '请求站点',
+      method: 'GET',
+      url: '@{loop.item.url}',
+      body: '',
+      headers: [],
+      timeoutMs: 5000,
+      noStore: true
     },
     {
       id: 'extract',
@@ -48,13 +42,12 @@ export function createPublicIpQuery(configs: SiteConfig[]): Workflow {
       x: 0,
       y: 0,
       name: '提取 IPv4',
-      value: '@{batch.item.value.body}',
-      mode: '@{batch.item.item.mode}',
-      selector: '@{batch.item.item.selector}',
-      check: 'ipv4',
-      batch: { items: '@{request.results}', fields: { id: '@{batch.item.item.id}', ip: '@{batch.value}' } }
+      value: '@{request.body}',
+      mode: '@{loop.item.mode}',
+      selector: '@{loop.item.selector}',
+      check: 'ipv4'
     },
-    { id: 'count', type: 'vote', x: 0, y: 0, items: '@{extract.results}', field: 'value.ip' },
+    { id: 'count', type: 'vote', x: 0, y: 0, items: '[]', field: '', value: '@{extract.value}' },
     {
       id: 'output',
       type: 'output',
@@ -64,7 +57,7 @@ export function createPublicIpQuery(configs: SiteConfig[]): Workflow {
         winnerIp: '@{count.winner}',
         winnerVotes: '@{count.winnerVotes}',
         votes: '@{count.votes}',
-        results: '@{extract.results}'
+        results: '@{count.results}'
       }
     }
   ])

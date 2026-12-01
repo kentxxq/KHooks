@@ -174,7 +174,11 @@ export function tally(results: SiteResult[], previousIp: string | null, checkedA
 const aiInstruction = `把用户请求转成一个 JSON 对象，格式为 {name,nodes,edges}。只返回 JSON。节点通用字段 {id,type,x,y}，id 用英文数字或连字符，x、y 为画布坐标且节点间隔至少 240 像素。触发器只有 manual、interval、fileWatch、system。节点类型：
 manual 无其他参数，输出 triggeredAt。
 interval 需要 seconds（1 到 86400）；可选 clock {time:"HH:mm",days?}，不填 days 表示每天，days 由 0（周日）到 6（周六）的数字组成。输出 triggeredAt。
-call 调用子工作流，需要 workflowId 和 args（字段名到 JSON 字符串或 @{节点ID.字段} 的映射）。被调用流程存在多个入口时，在 call 节点上填写 entryNodeId。通过 parallel 调用时，将 entryNodeId 写在 target {kind:"workflow",workflowId,args,entryNodeId} 中。公网 IP 查询统一使用内置「查询公网 IP」，例如 {"id":"check","type":"call","x":240,"y":0,"name":"查询公网 IP","workflowId":"${publicIpWorkflowId}","args":{}}。它输出 winnerIp、winnerVotes、votes、results。通知正文可引用 @{check.winnerIp}。
+call 调用子工作流，需要 workflowId 和 args（字段名到 JSON 字符串或 @{节点ID.字段} 的映射）。被调用流程存在多个入口时，在 call 节点上填写 entryNodeId。公网 IP 查询统一使用内置「查询公网 IP」，例如 {"id":"check","type":"call","x":240,"y":0,"name":"查询公网 IP","workflowId":"${publicIpWorkflowId}","args":{}}。它输出 winnerIp、winnerVotes、votes、results。通知正文可引用 @{check.winnerIp}。
+parallel 并行遍历数组，需要 items（JSON 数组或 @{节点ID.字段}），将每项展开为最多 10 路并发执行后续节点，下游可引用 @{节点ID.item}、@{节点ID.index}。
+extract 提取数据，需要 value（JSON 值或 @{节点ID.字段}）、mode（text/json 或 @{节点ID.字段}）、selector（正则捕获组或 JSONPath，支持 @{节点ID.字段}）、check（none/ipv4），输出 value。
+collect 汇总并行遍历结果，需位于 parallel 下游，需要 value（每项汇总表达式，如 @{节点ID.字段}），输出 values（成功结果列表）和 results（全部结果明细）。
+vote 计票，在 parallel 下游汇聚时需填写 value（如 @{节点ID.字段}，items 填 "[]"、field 填 ""）；独立使用时填写 items 和可选 field，输出 winner、winnerVotes、votes、results。
 valueChange 比较上游 JSON 值，需要 value（JSON 字符串或 @{节点ID.字段}），输出 value、previous、changed。首次成功检测的 changed 为 false。
 fileWatch 需要 path（绝对路径，如 C:/fake_info）、target（file/directory）、events（added/changed/removed 数组），输出 event、path、isDirectory、triggeredAt。
 httpPoll 是处理节点，需要 url、headers（{name,value} 数组）、jsonPath（可为空），输出 previous、value、status、triggeredAt、changed。

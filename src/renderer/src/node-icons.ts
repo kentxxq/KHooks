@@ -21,6 +21,7 @@ export const nodeIcons = {
   parallel: 'i-lucide-list-tree',
   extract: 'i-lucide-filter',
   vote: 'i-lucide-list-ordered',
+  collect: 'i-lucide-layers',
   valueChange: 'i-lucide-diff'
 } as const
 
@@ -38,6 +39,7 @@ export const nodeTones = {
   data: 'logic',
   extract: 'logic',
   vote: 'logic',
+  collect: 'logic',
   valueChange: 'logic',
   httpPoll: 'action',
   http: 'action',

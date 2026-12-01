@@ -1,14 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { Engine } from './engine'
 import type { Storage } from './storage'
-import {
-  graphSchema,
-  upgradeBatchNodes,
-  validateWorkflow,
-  zodMessage,
-  type Graph,
-  type Workflow
-} from '../shared/workflow'
+import { graphSchema, validateWorkflow, zodMessage, type Graph, type Workflow } from '../shared/workflow'
 import { builtinWorkflow } from '../shared/builtin-workflows'
 
 export class InvalidWorkflow extends Error {}
@@ -16,7 +9,6 @@ export class InvalidWorkflow extends Error {}
 export function parseRunnableGraph(input: unknown): Graph {
   const result = graphSchema.safeParse(input)
   if (!result.success) throw new InvalidWorkflow('流程格式无效：' + zodMessage(result.error))
-  upgradeBatchNodes(result.data)
   const error = validateWorkflow(result.data)
   if (error) throw new InvalidWorkflow('流程未通过校验：' + error)
   return result.data

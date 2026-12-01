@@ -88,6 +88,7 @@ h3 {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  isolation: isolate;
 }
 .topbar {
   flex: none;
@@ -698,6 +699,13 @@ h3 {
   color: var(--accent);
   font-weight: 600;
 }
+.flow-card-loop {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: light-dark(var(--color-violet-700), var(--color-violet-300));
+  background: light-dark(var(--color-violet-50), var(--color-violet-950));
+}
 .flow-card-meta {
   margin: 0 12px 10px;
   padding: 4px 8px;
@@ -749,12 +757,14 @@ h3 {
   display: flex;
   flex-direction: row;
   align-items: center;
+  gap: 2px;
+  padding: 3px;
   background: color-mix(in srgb, var(--surface) 94%, transparent);
   backdrop-filter: blur(10px);
   border: 1px solid var(--line);
   border-radius: 10px;
   box-shadow: 0 4px 16px rgb(0 0 0 / 8%);
-  overflow: hidden;
+  overflow: visible;
   margin: 14px;
 }
 .editor:not(.run-detail) .canvas .vue-flow__controls {
@@ -764,13 +774,35 @@ h3 {
   color: var(--ui-text-toned);
   background: transparent;
   border: none;
-  border-right: 1px solid var(--line);
+  border-radius: 7px;
 }
-.canvas .vue-flow__controls-button:last-child {
-  border-right: none;
+.canvas .vue-flow__controls-fitview {
+  position: relative;
+  margin-left: 9px;
 }
-.canvas .vue-flow__controls-button:hover {
+.canvas .vue-flow__controls-fitview::before {
+  content: '';
+  position: absolute;
+  left: -6px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 1px;
+  height: 16px;
+  background: var(--line);
+  pointer-events: none;
+}
+.canvas .canvas-controls-divider {
+  width: 1px;
+  height: 16px;
+  background: var(--line);
+  margin: 0 3px;
+  flex: none;
+}
+.canvas .vue-flow__controls-button:hover:not(:disabled) {
   background: var(--ui-bg-elevated);
+}
+.canvas .vue-flow__controls-button:disabled {
+  opacity: 0.4;
 }
 .canvas .vue-flow__controls-button[aria-pressed='true'] {
   color: var(--accent);
@@ -952,4 +984,36 @@ h3 {
   background: var(--ui-bg-muted);
   overflow: auto;
   font-size: 12px;
+}
+.node-outputs {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  display: grid;
+  gap: 8px;
+}
+.node-output-list {
+  display: grid;
+  gap: 5px;
+}
+.node-output-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--ui-bg-muted);
+  border: 1px solid var(--line);
+  font-size: 12px;
+}
+.node-output-item code {
+  font-family: Consolas, monospace;
+  font-size: 11px;
+  color: var(--dim);
+}
+.field-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
 }

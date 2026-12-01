@@ -37,10 +37,6 @@ export function preserveCallerEntries(flow: Workflow, previous: Workflow | undef
       if (!oldEntry || !isTrigger(oldEntry) || !executionEntry(flow, oldEntry.id))
         throw new Error('原入口仍被子工作流调用，请保留该入口')
       if (node.type === 'call') node.entryNodeId = oldEntry.id
-      if (node.type === 'parallel') {
-        node.workflowId = undefined
-        node.target = { kind: 'workflow', workflowId: flow.id, entryNodeId: oldEntry.id, args: reference.args ?? {} }
-      }
     }
   }
 }

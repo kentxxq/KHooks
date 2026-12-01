@@ -5,7 +5,7 @@ import { isEntry, isTrigger, nodeNames, type FlowNode } from '../../../shared/wo
 import { nodeIcons, nodeTones } from '../node-icons'
 
 const props = defineProps<{
-  data: { node: FlowNode; start: boolean; active: boolean; failed: boolean }
+  data: { node: FlowNode; start: boolean; inLoop?: boolean; active: boolean; failed: boolean }
   selected?: boolean
 }>()
 const name = computed(() => props.data.node.name?.trim())
@@ -14,7 +14,6 @@ const subtitle = computed(() => {
   if (n.type === 'ip') return `${n.sites.length} 个站点`
   if (n.type === 'interval') return n.clock?.time ?? `每 ${n.seconds} 秒`
   if (n.type === 'http') return n.method
-  if (n.type === 'parallel' && n.target?.kind === 'node') return n.target.name ?? nodeNames[n.target.config.type]
   return ''
 })
 </script>
@@ -37,7 +36,10 @@ const subtitle = computed(() => {
       </span>
       <UIcon v-if="data.active" class="step-mark" :name="data.failed ? 'i-lucide-circle-x' : 'i-lucide-circle-check'" />
     </div>
-    <div v-if="subtitle" class="flow-card-meta">{{ subtitle }}</div>
+    <div v-if="subtitle || data.inLoop" class="flow-card-meta" :class="{ 'flow-card-loop': data.inLoop }">
+      <template v-if="data.inLoop">逐项并行<template v-if="subtitle"> · {{ subtitle }}</template></template>
+      <template v-else>{{ subtitle }}</template>
+    </div>
     <Handle v-if="isEntry(data.node)" id="next" type="source" :position="Position.Right" />
     <div v-else-if="data.node.type !== 'output'" class="flow-card-branches">
       <!-- 条件节点运行期只按「是/否」出口调度,没有失败出口。 -->

@@ -8,6 +8,7 @@ import { executionEntries, inputOf, isTrigger, validateWorkflow } from '../../..
 import { builtinWorkflows } from '../../../shared/builtin-workflows'
 import type { Workflow } from '../../../shared/workflow'
 import RunEntryDialog from '../components/RunEntryDialog.vue'
+import RunResultPanel from '../components/RunResultPanel.vue'
 
 const store = useDesktop()
 const toast = useToast()
@@ -22,6 +23,11 @@ const deletion = ref<{ id: string; name: string }>()
 const copyDraft = ref<{ source: Workflow; name: string }>()
 
 const runChoice = ref<Workflow>()
+const activeRunTask = ref<{ taskId: string; name: string }>()
+const runSelected = ref('')
+const activeRun = computed(() =>
+  activeRunTask.value ? store.data?.runs.find((item) => item.taskId === activeRunTask.value?.taskId) : undefined
+)
 const triggers = (flow: Workflow) => flow.nodes.filter(isTrigger)
 const validationErrors = computed(() => {
   const workflows = store.data?.workflows ?? []
@@ -37,7 +43,11 @@ async function run(flow: Workflow, entryNodeId?: string): Promise<void> {
   const { id } = flow
   running.add(id)
   try {
-    await desktop.run(id, undefined, undefined, entryNodeId)
+    const taskId = await desktop.run(id, undefined, undefined, entryNodeId)
+    if (taskId) {
+      activeRunTask.value = { taskId, name: flow.name }
+      runSelected.value = ''
+    }
     await store.refresh()
   } catch (cause) {
     toast.add({ title: errorMessage(cause), color: 'error' })
@@ -280,6 +290,16 @@ const flowSections = computed(() => {
         {{ flowSearch.trim() ? '没有匹配的流程' : '暂无' + name }}
       </p>
     </section>
+    <RunResultPanel
+      v-if="activeRunTask"
+      v-model:selected="runSelected"
+      class="workflows-run-panel"
+      :run="activeRun"
+      :title="activeRun?.name ?? activeRunTask.name"
+      closable
+      show-status
+      @close="activeRunTask = undefined"
+    />
     <RunEntryDialog :graph="runChoice" @select="runFrom" @close="runChoice = undefined" />
     <UModal
       :open="Boolean(copyDraft)"
@@ -327,3 +347,13 @@ const flowSections = computed(() => {
     </UModal>
   </main>
 </template>
+
+<style scoped>
+.workflows-run-panel {
+  position: fixed;
+  top: 64px;
+  right: 12px;
+  bottom: 14px;
+  z-index: 30;
+}
+</style>

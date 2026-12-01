@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, ref, toRaw, useTemplateRef, watch } from 'vue'
-import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute } from 'vue-router'
+import { computed, nextTick, onMounted, onUnmounted, ref, toRaw, useTemplateRef, watch } from 'vue'
+import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import { useToast } from '@nuxt/ui/composables/useToast'
 import type { Connection, XYPosition } from '@xyflow/vue'
 import {
@@ -37,8 +37,10 @@ import { nodeIcons, nodeTones } from '../node-icons'
 import FlowCanvas from '../components/FlowCanvas.vue'
 import NodeConfig from '../components/NodeConfig.vue'
 import RunEntryDialog from '../components/RunEntryDialog.vue'
+import RunResultPanel from '../components/RunResultPanel.vue'
 
 const route = useRoute()
+const router = useRouter()
 const store = useDesktop()
 const toast = useToast()
 const builtin = computed(() => builtinWorkflow(String(route.params.id)))
@@ -48,8 +50,9 @@ const flowCanvas = useTemplateRef<InstanceType<typeof FlowCanvas>>('flowCanvas')
 const selection = ref<{ nodes: string[]; edges: string[] }>({ nodes: [], edges: [] })
 const previewType = ref<FlowNode['type']>()
 const draggedNode = ref<LibraryNode>()
-const pending = ref<'save' | 'enable' | 'disable' | 'run' | 'component' | 'reload' | 'revise'>()
+const pending = ref<'save' | 'enable' | 'disable' | 'run' | 'component' | 'reload' | 'revise' | 'copy'>()
 const componentDraft = ref<{ name: string; node: FlowNode }>()
+const copyName = ref<string>()
 const aiOpen = ref(false)
 const aiPrompt = ref('')
 const aiReady = computed(() => {
@@ -79,10 +82,16 @@ const canRun = computed(() => Boolean(runGraph.value && executionEntries(runGrap
 const runChoice = ref<{ flow: Workflow; saved: boolean }>()
 const previewInputs = ref('{}')
 const inputDialog = ref(false)
+const activeRunTaskId = ref<string>()
+const runPanelOpen = ref(false)
+const runSelected = ref('')
+const activeRun = computed(() =>
+  activeRunTaskId.value ? store.data?.runs.find((item) => item.taskId === activeRunTaskId.value) : undefined
+)
 const libraryGroups = [
   { label: '触发器', types: ['manual', 'interval', 'fileWatch', 'system'] },
   { label: '输入与输出', types: ['input', 'output'] },
-  { label: '逻辑', types: ['condition', 'parallel', 'delay', 'data', 'extract', 'vote', 'valueChange'] },
+  { label: '逻辑', types: ['condition', 'parallel', 'collect', 'vote', 'delay', 'data', 'extract', 'valueChange'] },
   { label: '操作', types: ['httpPoll', 'http', 'notification', 'fileRead', 'fileWrite', 'llm'] }
 ] as const
 const nodeUses: Partial<Record<FlowNode['type'], string>> = {
@@ -103,6 +112,9 @@ watch(
     if (current.id !== previous?.id) {
       nameError.value = ''
       select('')
+      activeRunTaskId.value = undefined
+      runPanelOpen.value = false
+      runSelected.value = ''
     }
     if (current.id !== previous?.id || !draft.value || JSON.stringify(draft.value) === JSON.stringify(previous)) {
       draft.value = copy(current)
@@ -126,12 +138,23 @@ function canNavigate(): boolean | Promise<boolean> {
 onBeforeRouteLeave(canNavigate)
 onBeforeRouteUpdate(canNavigate)
 
+function handleKeydown(event: KeyboardEvent): void {
+  if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== 's') return
+  event.preventDefault()
+  if (!draft.value || locked.value || event.repeat) return
+  if (dirty.value) void perform('save')
+  else toast.add({ title: '保存成功', color: 'success' })
+}
+onMounted(() => window.addEventListener('keydown', handleKeydown))
+onUnmounted(() => window.removeEventListener('keydown', handleKeydown))
+
 function select(id: string): void {
   previewType.value = undefined
   selection.value = { nodes: id ? [id] : [], edges: [] }
 }
 
 function inspect(type: FlowNode['type']): void {
+  runPanelOpen.value = false
   select('')
   previewType.value = type
 }
@@ -139,6 +162,9 @@ function inspect(type: FlowNode['type']): void {
 function updateSelection(current: typeof selection.value): void {
   selection.value = current
   if (current.nodes.length || current.edges.length) previewType.value = undefined
+  if (runPanelOpen.value && current.nodes.length === 1) {
+    runSelected.value = current.nodes[0]
+  }
 }
 
 function canAdd(type: FlowNode['type']): boolean {
@@ -187,6 +213,7 @@ function addNode(source: LibraryNode, position?: XYPosition): void {
   flow.nodes.push(
     typeof source === 'string' ? createNode(type, id, x, y) : instantiateComponent(toRaw(source), id, x, y)
   )
+  runPanelOpen.value = false
   select(id)
 }
 
@@ -227,6 +254,34 @@ function openComponentDialog(current: FlowNode): void {
 
 function closeComponentDialog(): void {
   if (!busy.value) componentDraft.value = undefined
+}
+
+function requestCopyBuiltin(): void {
+  if (!builtin.value || busy.value) return
+  const suffix = ' 副本'
+  copyName.value = builtin.value.name.slice(0, 100 - suffix.length).trimEnd() + suffix
+}
+
+function closeCopyDialog(): void {
+  if (!busy.value) copyName.value = undefined
+}
+
+async function confirmCopyBuiltin(): Promise<void> {
+  const source = builtin.value
+  const name = copyName.value?.trim()
+  if (!source || !name || busy.value) return
+  pending.value = 'copy'
+  try {
+    const flow = { ...copy(source), id: crypto.randomUUID(), name, enabled: false }
+    await desktop.save(flow)
+    copyName.value = undefined
+    await store.refresh()
+    await router.push({ name: 'editor', params: { id: flow.id } })
+  } catch (cause) {
+    toast.add({ title: errorMessage(cause), color: 'error' })
+  } finally {
+    pending.value = undefined
+  }
 }
 
 async function saveComponent(): Promise<void> {
@@ -287,6 +342,7 @@ async function perform(
         draft.value = workflowSchema.parse({ ...snapshot, enabled: draft.value.enabled })
       }
       await store.refresh()
+      if (action === 'save') toast.add({ title: '保存成功', color: 'success' })
     }
     if (action === 'enable' || action === 'disable') {
       await desktop.enable(snapshot.id, action === 'enable')
@@ -297,13 +353,20 @@ async function perform(
       const inputs: unknown = withInputs ? JSON.parse(previewInputs.value) : undefined
       if (withInputs && (!inputs || typeof inputs !== 'object' || Array.isArray(inputs)))
         throw new Error('运行参数需要 JSON 对象')
-      await desktop.run(
+      const taskId = await desktop.run(
         id,
         useSaved ? undefined : { name, kind, nodes, edges },
         inputs as Record<string, unknown> | undefined,
         selection?.entryNodeId
       )
       inputDialog.value = false
+      if (taskId) {
+        activeRunTaskId.value = taskId
+        runSelected.value = ''
+        runPanelOpen.value = true
+        previewType.value = undefined
+        sampleDrawerOpen.value = false
+      }
       await store.refresh()
     }
   } catch (cause) {
@@ -388,7 +451,9 @@ const confirmDialog = ref<{
 const hasInspectorTarget = computed(() =>
   Boolean(preview.value || node.value || selection.value.nodes.length > 1 || selection.value.edges.length)
 )
-const showInspector = computed(() => !inspectorDismissed.value && (hasInspectorTarget.value || sampleDrawerOpen.value))
+const showInspector = computed(
+  () => !runPanelOpen.value && !inspectorDismissed.value && (hasInspectorTarget.value || sampleDrawerOpen.value)
+)
 const filteredLibraryGroups = computed(() => {
   const q = nodeSearch.value.trim().toLowerCase()
   const groups = libraryGroups
@@ -441,6 +506,13 @@ watch([() => selection.value.nodes.join(','), () => selection.value.edges.join('
   }
 })
 
+watch(runSelected, (nodeId) => {
+  if (!runPanelOpen.value) return
+  if (nodeId && draft.value?.nodes.some((item) => item.id === nodeId)) {
+    selection.value = { nodes: [nodeId], edges: [] }
+  }
+})
+
 function askConfirm(options: { title: string; description: string; confirmLabel: string }): Promise<boolean> {
   return new Promise((resolve) => {
     confirmDialog.value = { ...options, resolve }
@@ -455,6 +527,7 @@ function resolveConfirm(ok: boolean): void {
 }
 
 function toggleSampleDrawer(): void {
+  runPanelOpen.value = false
   const next = !(sampleDrawerOpen.value && !inspectorDismissed.value)
   sampleDrawerOpen.value = next
   inspectorDismissed.value = !next
@@ -465,6 +538,19 @@ function closeInspector(): void {
   sampleDrawerOpen.value = false
   previewType.value = undefined
   select('')
+}
+
+function closeRunPanel(): void {
+  runPanelOpen.value = false
+  inspectorDismissed.value = true
+}
+
+async function arrangeCanvas(): Promise<void> {
+  if (runPanelOpen.value) {
+    runPanelOpen.value = false
+    await nextTick()
+  }
+  await flowCanvas.value?.arrangeNodes()
 }
 </script>
 
@@ -566,35 +652,52 @@ function closeInspector(): void {
         </div>
 
         <!-- 右上悬浮胶囊 -->
-        <div v-if="!builtin" class="canvas-island canvas-island-right">
+        <div v-if="builtin" class="canvas-island canvas-island-right">
           <UButton
-            color="neutral"
-            variant="ghost"
+            color="primary"
+            variant="soft"
+            size="sm"
+            icon="i-lucide-copy"
+            :disabled="busy"
+            @click="requestCopyBuiltin"
+            >复制并编辑</UButton
+          >
+        </div>
+        <div v-else class="canvas-island canvas-island-right toolbar-island">
+          <UButton
+            color="primary"
+            variant="soft"
             size="sm"
             icon="i-lucide-sparkles"
             :disabled="busy"
             @click="aiOpen = true"
             >AI 修改</UButton
           >
-          <UButton
-            color="neutral"
-            variant="ghost"
-            size="sm"
-            icon="i-lucide-layout-list"
-            label="美化布局"
-            :disabled="locked || !flowCanvas?.canArrange"
-            @click="flowCanvas?.arrangeNodes()"
-          />
-          <UButton
-            v-if="sample"
-            :color="sampleDrawerOpen && !inspectorDismissed ? 'primary' : 'neutral'"
-            :variant="sampleDrawerOpen && !inspectorDismissed ? 'soft' : 'ghost'"
-            size="sm"
-            icon="i-lucide-history"
-            aria-label="最近一次检测"
-            title="最近一次检测"
-            @click="toggleSampleDrawer"
-          />
+          <UTooltip v-if="sample" text="最近一次检测">
+            <UButton
+              :color="sampleDrawerOpen && !inspectorDismissed ? 'primary' : 'neutral'"
+              :variant="sampleDrawerOpen && !inspectorDismissed ? 'soft' : 'ghost'"
+              size="sm"
+              icon="i-lucide-history"
+              aria-label="最近一次检测"
+              @click="toggleSampleDrawer"
+            />
+          </UTooltip>
+          <span class="toolbar-divider" aria-hidden="true" />
+          <div v-if="hasTrigger || draft.enabled" class="enable-pill" :class="{ active: draft.enabled }">
+            <span class="enable-dot" aria-hidden="true" />
+            <label for="flow-enable-switch" class="enable-label">{{ draft.enabled ? '已启用' : '未启用' }}</label>
+            <USwitch
+              id="flow-enable-switch"
+              size="sm"
+              color="success"
+              :model-value="draft.enabled"
+              :disabled="busy"
+              :loading="pending === 'enable' || pending === 'disable'"
+              aria-label="启用或停用流程"
+              @update:model-value="perform(draft.enabled ? 'disable' : 'enable')"
+            />
+          </div>
           <UButton
             color="neutral"
             variant="outline"
@@ -605,31 +708,27 @@ function closeInspector(): void {
             @click="perform('run')"
             >{{ hasTrigger ? '运行' : '手动运行' }}</UButton
           >
-          <UButton
-            :color="dirty ? 'primary' : 'neutral'"
-            :variant="dirty ? 'soft' : 'outline'"
-            size="sm"
-            icon="i-lucide-save"
-            :disabled="busy || !dirty"
-            @click="perform('save')"
-            >保存</UButton
-          >
-          <UButton
-            v-if="hasTrigger || draft.enabled"
-            :color="draft.enabled ? 'neutral' : 'primary'"
-            size="sm"
-            :icon="draft.enabled ? 'i-lucide-pause' : 'i-lucide-power'"
-            :disabled="busy"
-            @click="perform(draft.enabled ? 'disable' : 'enable')"
-            >{{ draft.enabled ? '停用' : '启用' }}</UButton
-          >
+          <UTooltip text="保存 (Ctrl+S)">
+            <UButton
+              :color="dirty ? 'primary' : 'neutral'"
+              :variant="dirty ? 'solid' : 'soft'"
+              size="sm"
+              icon="i-lucide-save"
+              :disabled="busy || !dirty"
+              :loading="pending === 'save'"
+              @click="perform('save')"
+              >保存</UButton
+            >
+          </UTooltip>
+          <span class="toolbar-divider" aria-hidden="true" />
           <UPopover v-model:open="moreOpen" :content="{ align: 'end', sideOffset: 8 }">
             <UButton
               color="neutral"
               variant="ghost"
               size="sm"
-              icon="i-lucide-sliders-horizontal"
+              icon="i-lucide-ellipsis-vertical"
               aria-label="流程选项"
+              title="流程选项"
             />
             <template #content>
               <div class="more-popover">
@@ -691,9 +790,11 @@ function closeInspector(): void {
           :key="draft.id"
           :selection="selection"
           :graph="draft"
+          :run="runPanelOpen ? activeRun : undefined"
           :readonly="locked"
           :dragged-node="draggedNode"
           :allow-save-component="!locked"
+          :allow-arrange="!builtin"
           @update:selection="updateSelection"
           @connect="connect"
           @move="move"
@@ -704,11 +805,20 @@ function closeInspector(): void {
           "
           @remove-selection="removeSelection"
           @save-component="openComponentDialog"
+          @arrange="arrangeCanvas"
         />
       </section>
 
-      <!-- 右侧配置侧栏（与左侧节点侧栏统一风格） -->
-      <aside v-if="showInspector" class="inspector">
+      <!-- 右侧运行结果或配置侧栏（与运行记录共用面板组件） -->
+      <RunResultPanel
+        v-if="runPanelOpen"
+        v-model:selected="runSelected"
+        :run="activeRun"
+        closable
+        show-status
+        @close="closeRunPanel"
+      />
+      <aside v-else-if="showInspector" class="inspector">
         <div class="panel-title">
           <UIcon name="i-lucide-sliders-horizontal" />
           <span>{{ sampleDrawerOpen && !hasInspectorTarget ? '最近一次检测' : '节点配置' }}</span>
@@ -903,6 +1013,37 @@ function closeInspector(): void {
       </template>
     </UModal>
     <UModal
+      :open="copyName !== undefined"
+      title="复制并编辑"
+      :close="!busy"
+      :dismissible="!busy"
+      @update:open="!$event && closeCopyDialog()"
+    >
+      <template #body>
+        <form id="copy-builtin-form" class="fields" @submit.prevent="confirmCopyBuiltin">
+          <label for="copy-builtin-name">新流程名称</label>
+          <UInput
+            id="copy-builtin-name"
+            v-model="copyName"
+            :maxlength="100"
+            :disabled="busy"
+            autofocus
+            class="full-width"
+          />
+        </form>
+      </template>
+      <template #footer>
+        <UButton color="neutral" variant="outline" :disabled="busy" @click="closeCopyDialog">取消</UButton>
+        <UButton
+          type="submit"
+          form="copy-builtin-form"
+          :disabled="busy || !copyName?.trim()"
+          :loading="pending === 'copy'"
+          >复制</UButton
+        >
+      </template>
+    </UModal>
+    <UModal
       :open="Boolean(confirmDialog)"
       :title="confirmDialog?.title"
       :description="confirmDialog?.description"
@@ -919,3 +1060,54 @@ function closeInspector(): void {
     <RouterLink to="/" class="text-link">返回流程</RouterLink>
   </main>
 </template>
+
+<style scoped>
+.toolbar-island {
+  gap: 6px;
+  padding: 5px 8px;
+}
+.toolbar-divider {
+  width: 1px;
+  height: 18px;
+  background: var(--line);
+  flex: none;
+  margin: 0 2px;
+}
+.enable-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 7px 3px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--ui-bg-muted);
+  color: var(--ui-text-toned);
+  transition:
+    background 0.15s,
+    border-color 0.15s,
+    color 0.15s;
+}
+.enable-pill.active {
+  background: var(--success-bg);
+  border-color: var(--success-border);
+  color: var(--success);
+}
+.enable-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--dim);
+  flex: none;
+  transition: background 0.15s;
+}
+.enable-pill.active .enable-dot {
+  background: var(--success);
+}
+.enable-label {
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+}
+</style>

@@ -16,7 +16,13 @@ import {
   type XYPosition
 } from '@xyflow/vue'
 import type { Run } from '../../../shared/ipc'
-import { executionEntries, validateConnections, type FlowNode, type Graph } from '../../../shared/workflow'
+import {
+  analyzeParallelScopes,
+  executionEntries,
+  validateConnections,
+  type FlowNode,
+  type Graph
+} from '../../../shared/workflow'
 import FlowCard from './FlowCard.vue'
 import { arrangeWorkflow, type NodeGeometry } from '../flow-layout'
 import { nodeDragKey, nodeDragType, useDesktop, type LibraryNode } from '../model'
@@ -29,6 +35,7 @@ const props = defineProps<{
   run?: Run
   draggedNode?: LibraryNode
   allowSaveComponent?: boolean
+  allowArrange?: boolean
 }>()
 const emit = defineEmits<{
   connect: [connection: Connection]
@@ -37,6 +44,7 @@ const emit = defineEmits<{
   paneClick: []
   removeSelection: [selection: CanvasSelection]
   saveComponent: [node: FlowNode]
+  arrange: []
 }>()
 
 const store = useDesktop()
@@ -61,19 +69,20 @@ const menuItems = computed<ContextMenuItem[]>(() => {
   }
   if (props.allowSaveComponent && target.nodes.length === 1 && !target.edges.length) {
     const node = props.graph.nodes.find((item) => item.id === target.nodes[0])
-    if (node && !['ip', 'input', 'output', 'call', 'parallel'].includes(node.type))
+    if (node && !['ip', 'input', 'output', 'call', 'parallel', 'collect'].includes(node.type))
       items.push({ label: '另存为组件', icon: 'i-lucide-bookmark-plus', onSelect: () => emit('saveComponent', node) })
   }
   return items
 })
 const fitInitially = props.graph.nodes.length > 0
+const parallelScopes = computed(() => analyzeParallelScopes(props.graph))
 const entryIds = computed(() => {
   if (!props.run) return new Set(executionEntries(props.graph).map(({ id }) => id))
   const entry = props.run.entryNodeId ?? props.run.steps[0]?.nodeId
   const fallback = executionEntries(props.graph)
   return new Set(entry ? [entry] : fallback.length === 1 ? [fallback[0].id] : [])
 })
-type CanvasNode = Node<{ node: FlowNode; start: boolean; active: boolean; failed: boolean }>
+type CanvasNode = Node<{ node: FlowNode; start: boolean; inLoop: boolean; active: boolean; failed: boolean }>
 const nodes = shallowRef<CanvasNode[]>([])
 const edges = shallowRef<Edge[]>([])
 watch(
@@ -84,7 +93,13 @@ watch(
         id: node.id,
         type: 'card',
         position: { x: node.x, y: node.y },
-        data: { node, start: entryIds.value.has(node.id), active: Boolean(step), failed: Boolean(step?.error) }
+        data: {
+          node,
+          start: entryIds.value.has(node.id),
+          inLoop: parallelScopes.value.bodyOf.has(node.id),
+          active: Boolean(step),
+          failed: Boolean(step?.error)
+        }
       }
     }),
   (items) => {
@@ -266,14 +281,21 @@ watch(
         </template>
         <Background :gap="22" :size="1.2" />
         <Controls position="bottom-left" :show-interactive="false" :fit-view-options="fitOptions">
-          <ControlButton
-            v-if="!readonly"
-            label="框选模式"
-            :aria-pressed="boxSelecting"
-            @click="boxSelectionEnabled = !boxSelectionEnabled"
-          >
-            <UIcon name="i-lucide-square-dashed-mouse-pointer" mode="svg" />
-          </ControlButton>
+          <UTooltip v-if="allowArrange" text="美化布局" :content="{ side: 'top', sideOffset: 6 }">
+            <ControlButton label="美化布局" :disabled="readonly || !canArrange" @click="emit('arrange')">
+              <UIcon name="i-lucide-layout-list" mode="svg" />
+            </ControlButton>
+          </UTooltip>
+          <span v-if="!readonly" class="canvas-controls-divider" aria-hidden="true" />
+          <UTooltip v-if="!readonly" text="框选模式" :content="{ side: 'top', sideOffset: 6 }">
+            <ControlButton
+              label="框选模式"
+              :aria-pressed="boxSelecting"
+              @click="boxSelectionEnabled = !boxSelectionEnabled"
+            >
+              <UIcon name="i-lucide-square-dashed-mouse-pointer" mode="svg" />
+            </ControlButton>
+          </UTooltip>
         </Controls>
       </VueFlow>
       <div v-if="!graph.nodes.length" class="canvas-empty">

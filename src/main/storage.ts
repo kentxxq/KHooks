@@ -9,8 +9,6 @@ import {
   formatFieldRef,
   isTrigger,
   mapNodeTemplates,
-  upgradeBatchHttp,
-  upgradeBatchNodes,
   validateWorkflow,
   workflowSchema,
   type NodeComponent,
@@ -131,7 +129,6 @@ export class Storage {
           migrated = true
         }
         const parsed = readWorkflow(flow)
-        if (upgradeBatchNodes(parsed)) migrated = true
         if (parsed.enabled && (!parsed.nodes.some(isTrigger) || validateWorkflow(parsed))) {
           parsed.enabled = false
           migrated = true
@@ -151,11 +148,6 @@ export class Storage {
         }
         const parsed = componentSchema.parse(component)
         if (upgradeTemplates) mapNodeTemplates(parsed.config, migrateTemplate)
-        const upgraded = upgradeBatchHttp(parsed.config)
-        if (upgraded) {
-          parsed.config = upgraded
-          migrated = true
-        }
         return [parsed]
       } catch (error) {
         dropped++

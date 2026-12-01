@@ -24,14 +24,7 @@ import { Storage } from './storage'
 import { WindowsEvents } from './windows-events'
 import { parseAiGraph, Workflows } from './workflows'
 import { startWorkflowCli } from './workflow-cli'
-import {
-  componentSchema,
-  graphSchema,
-  parseHttpUrl,
-  siteConfig,
-  upgradeBatchHttp,
-  zodMessage
-} from '../shared/workflow'
+import { componentSchema, graphSchema, parseHttpUrl, siteConfig, zodMessage } from '../shared/workflow'
 import type { Desktop, Invocation, Settings, Theme, Update } from '../shared/ipc'
 import {
   appUserModelId,
@@ -399,7 +392,6 @@ function registerIpc(): void {
   bind('saveComponent', async (input) => {
     const component = componentSchema.parse({ ...input, id: randomUUID() })
     if (component.config.type === 'ip') throw new Error('请使用内置「查询公网 IP」工作流')
-    component.config = upgradeBatchHttp(component.config) ?? component.config
     await store.change((state) => {
       state.components.push(component)
     })
@@ -412,7 +404,8 @@ function registerIpc(): void {
       draft,
       draft === undefined ? 'saved' : 'preview',
       inputs === undefined ? {} : z.record(z.string(), z.json()).parse(inputs),
-      idSchema.optional().parse(entryNodeId)
+      idSchema.optional().parse(entryNodeId),
+      false
     )
   )
   bind('pickPath', async (input) => {

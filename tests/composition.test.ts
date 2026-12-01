@@ -165,14 +165,10 @@ it('并行遍历子工作流最多并发十项，保留输入顺序和单项失�
   const items = Array.from({ length: 12 }, (_, index) => index)
   await engine.save(
     chain('parent', [
-      {
-        ...position,
-        id: 'batch',
-        type: 'parallel',
-        items: JSON.stringify(items),
-        target: { kind: 'workflow', workflowId: 'child', args: { index: '@{batch.item}' } }
-      },
-      { ...position, id: 'result', type: 'data', value: '"@{batch.results}"' }
+      { ...position, id: 'batch', type: 'parallel', items: JSON.stringify(items) },
+      { ...position, id: 'call', type: 'call', workflowId: 'child', args: { index: '@{batch.item}' } },
+      { ...position, id: 'collect', type: 'collect', value: '@{call.index}' },
+      { ...position, id: 'result', type: 'data', value: '"@{collect.results}"' }
     ])
   )
 
@@ -190,10 +186,10 @@ it('并行遍历子工作流最多并发十项，保留输入顺序和单项失�
   const [record] = store.state.runs
   expect(record.status).toBe('success')
   expect(returned.at(-1)).toBe(0)
-  expect(record.steps[0].calls?.map((call) => call.item)).toEqual(items)
+  expect(record.steps.find((step) => step.type === 'call')?.calls?.map((call) => call.item)).toEqual(items)
   expect(record.steps.at(-1)?.output).toEqual({
     value: items.map((index) =>
-      index === 3 ? { index, item: index, error: 'HTTP 503' } : { index, item: index, value: { index } }
+      index === 3 ? { index, item: index, error: 'HTTP 503' } : { index, item: index, value: index }
     )
   })
 })

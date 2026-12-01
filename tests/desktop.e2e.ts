@@ -113,19 +113,10 @@ test('在开发版配置并行遍历目标并查看公网 IP 变化的运行记�
 
   await page.getByRole('button', { name: '新建流程' }).first().click()
   await page.getByLabel('流程名称').fill('遍历设置')
-  await page.evaluate(() => window.khooks.saveComponent({ name: '测试延时', config: { type: 'delay', seconds: 2 } }))
   await page.getByRole('button', { name: '并行遍历', exact: true }).click()
   const inspector = page.locator('aside.inspector')
-  const target = inspector.getByLabel('遍历目标', { exact: true })
-  await expect(target).toBeDisabled()
   await inspector.getByRole('button', { name: '添加并行遍历' }).click()
-  await expect(target).toBeEnabled()
-  await target.selectOption('node:http')
-  await expect(inspector.getByLabel('请求地址')).toBeVisible()
-  await target.selectOption({ label: '组件 · 测试延时' })
-  await expect(inspector.locator('legend')).toHaveText('延时等待')
-  await target.selectOption(`workflow:${publicIpWorkflowId}`)
-  await expect(inspector.getByRole('link', { name: '查看工作流' })).toBeVisible()
+  await expect(inspector.getByLabel('输入数组')).toBeVisible()
   const save = page.getByRole('button', { name: '保存', exact: true })
   await save.click()
   await expect
@@ -134,10 +125,7 @@ test('在开发版配置并行遍历目标并查看公网 IP 变化的运行记�
         async () => (await window.khooks.snapshot()).workflows.find(({ name }) => name === '遍历设置')?.nodes[0]
       )
     )
-    .toMatchObject({
-      type: 'parallel',
-      target: { kind: 'workflow', workflowId: publicIpWorkflowId, args: {} }
-    })
+    .toMatchObject({ type: 'parallel', items: '[]' })
   await expect(save).toBeDisabled()
 
   const monitor: Workflow = {
