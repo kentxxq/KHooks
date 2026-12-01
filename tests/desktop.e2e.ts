@@ -38,10 +38,13 @@ test('在开发版配置并行遍历目标并查看公网 IP 变化的运行记�
   await writeFile(
     join(profile, 'khooks.json'),
     JSON.stringify({
-      version: 1,
+      version: 2,
+      theme: 'light',
+      autoCheckUpdate: true,
       workflows: [],
-      baselines: {},
-      samples: {},
+      pollBaselines: {},
+      clockDates: {},
+      queue: [],
       runs: [],
       ai: { url: '', model: '', encryptedKey: '' }
     })

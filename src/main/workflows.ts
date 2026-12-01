@@ -14,15 +14,6 @@ export function parseRunnableGraph(input: unknown): Graph {
   return result.data
 }
 
-export function parseAiGraph(input: unknown, draft?: Graph): Graph {
-  const graph = parseRunnableGraph(input)
-  const existing = new Set(draft?.nodes.filter((node) => node.type === 'ip').map(({ id }) => id))
-  if (graph.nodes.some((node) => node.type === 'ip' && !existing.has(node.id))) {
-    throw new InvalidWorkflow('请使用内置「查询公网 IP」工作流')
-  }
-  return graph
-}
-
 export class WorkflowEnableError extends Error {
   constructor(
     readonly workflowId: string,

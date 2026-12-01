@@ -3,7 +3,6 @@ import type { FlowNode } from '../../shared/workflow'
 export const nodeIcons = {
   manual: 'i-lucide-mouse-pointer-2',
   interval: 'i-lucide-timer',
-  ip: 'i-lucide-globe',
   fileWatch: 'i-lucide-folder-search',
   httpPoll: 'i-lucide-refresh-cw',
   system: 'i-lucide-monitor',
@@ -28,7 +27,6 @@ export const nodeIcons = {
 export const nodeTones = {
   manual: 'trigger',
   interval: 'trigger',
-  ip: 'trigger',
   fileWatch: 'trigger',
   system: 'trigger',
   input: 'neutral',

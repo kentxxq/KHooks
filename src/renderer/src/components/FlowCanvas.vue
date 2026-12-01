@@ -34,7 +34,6 @@ const props = defineProps<{
   readonly?: boolean
   run?: Run
   draggedNode?: LibraryNode
-  allowSaveComponent?: boolean
   allowArrange?: boolean
 }>()
 const emit = defineEmits<{
@@ -43,7 +42,6 @@ const emit = defineEmits<{
   dropNode: [source: LibraryNode, position: XYPosition]
   paneClick: []
   removeSelection: [selection: CanvasSelection]
-  saveComponent: [node: FlowNode]
   arrange: []
 }>()
 
@@ -66,11 +64,6 @@ const menuItems = computed<ContextMenuItem[]>(() => {
       color: 'error',
       onSelect: () => emit('removeSelection', target)
     })
-  }
-  if (props.allowSaveComponent && target.nodes.length === 1 && !target.edges.length) {
-    const node = props.graph.nodes.find((item) => item.id === target.nodes[0])
-    if (node && !['ip', 'input', 'output', 'call', 'parallel', 'collect'].includes(node.type))
-      items.push({ label: '另存为组件', icon: 'i-lucide-bookmark-plus', onSelect: () => emit('saveComponent', node) })
   }
   return items
 })
@@ -158,7 +151,7 @@ function changeContextMenu(open: boolean): void {
 }
 
 function selectForContextMenu(kind: keyof CanvasSelection, id: string): void {
-  if (props.readonly && !props.allowSaveComponent) return
+  if (props.readonly) return
   const current = selection.value
   if (current[kind].includes(id)) {
     contextSelection.value = current
@@ -238,7 +231,7 @@ watch(
   <UContextMenu
     :open="menuOpen && menuItems.length > 0"
     :items="menuItems"
-    :disabled="readonly && !allowSaveComponent"
+    :disabled="readonly"
     @update:open="changeContextMenu"
   >
     <div

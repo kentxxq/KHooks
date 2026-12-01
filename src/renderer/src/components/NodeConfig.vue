@@ -4,7 +4,6 @@ import { useToast } from '@nuxt/ui/composables/useToast'
 import {
   analyzeParallelScopes,
   conversions,
-  createSiteConfig,
   fileEvents,
   inferArrayItemKeys,
   inputOf,
@@ -14,19 +13,15 @@ import {
   outputFields,
   parentsOf,
   parameterTypes,
-  siteId,
-  sites,
   systemEvents,
   validateWorkflow,
   workflowReference,
   type FlowNode,
   type Graph,
-  type Rule,
-  type SiteConfig,
-  type SiteId
+  type Rule
 } from '../../../shared/workflow'
 import { builtinWorkflow, builtinWorkflows } from '../../../shared/builtin-workflows'
-import { copy, desktop, entryOptions, errorMessage, useDesktop } from '../model'
+import { desktop, entryOptions, errorMessage, useDesktop } from '../model'
 import VariableInput from './VariableInput.vue'
 
 const props = defineProps<{
@@ -56,8 +51,6 @@ const typeOptions = parameterTypes.map((value) => ({
   value,
   label: { string: '文本', number: '数字', boolean: '布尔', object: '对象', array: '数组', json: '任意 JSON' }[value]
 }))
-const testing = ref<Partial<Record<SiteId, boolean>>>({})
-const pathErrors = ref<Partial<Record<SiteId, { path: string; message: string }>>>({})
 const variableFields = computed<{ id: string; label: string }[]>((previous) => {
   const parents = parentsOf(props.graph, props.node.id)
   const fields = parents.flatMap((node, index) => {
@@ -164,13 +157,6 @@ const matchModeOptions = [
 ]
 const methodOptions = methods.map((value) => ({ value, label: value }))
 
-function siteModeOptions(config: SiteConfig): { value: SiteConfig['mode']; label: string }[] {
-  const options: { value: SiteConfig['mode']; label: string }[] = []
-  if ('text' in sites[config.id]) options.push({ value: 'text', label: '纯文本' })
-  if ('json' in sites[config.id] || config.mode === 'json') options.push({ value: 'json', label: 'JSON' })
-  return options
-}
-
 function change<N extends FlowNode>(node: N, patch: Partial<N>): void {
   emit('change', { ...node, ...patch })
 }
@@ -180,49 +166,6 @@ function clampNumber(value: unknown, fallback: number, min: number, max: number)
   const input = Number(value)
   if (!Number.isFinite(input) || input < min) return fallback
   return Math.min(Math.max(Math.round(input), min), max)
-}
-
-function toggleSite(id: SiteId, selected: boolean): void {
-  if (props.node.type !== 'ip') return
-  delete pathErrors.value[id]
-  const selection = props.node.sites.filter((site) => site.id !== id)
-  if (selected) selection.push(createSiteConfig(id))
-  change(props.node, { sites: selection })
-}
-
-function changeSite(config: SiteConfig, patch: Partial<SiteConfig>): void {
-  if (props.node.type !== 'ip') return
-  delete pathErrors.value[config.id]
-  change(props.node, { sites: props.node.sites.map((site) => (site.id === config.id ? { ...site, ...patch } : site)) })
-}
-
-function pathError(config: SiteConfig): string | undefined {
-  const issue = pathErrors.value[config.id]
-  if (issue?.path === config.path) return issue.message
-}
-
-async function test(config: SiteConfig): Promise<void> {
-  const input = copy(config)
-  delete pathErrors.value[input.id]
-  if (input.mode === 'json' && !input.path.trim().startsWith('$')) {
-    pathErrors.value[input.id] = { path: input.path, message: 'JSONPath 必须以 $ 开头' }
-    return
-  }
-  testing.value[input.id] = true
-  try {
-    const result = await desktop.probe(input)
-    if (result.error === 'JSONPath 必须匹配一个值') {
-      pathErrors.value[input.id] = { path: input.path, message: result.error }
-    } else if (result.error) {
-      toast.add({ title: sites[input.id].name + ' · ' + result.error, color: 'error' })
-    } else {
-      toast.add({ title: sites[input.id].name + ' · ' + result.ip, color: 'success' })
-    }
-  } catch (cause) {
-    toast.add({ title: errorMessage(cause), color: 'error' })
-  } finally {
-    testing.value[input.id] = false
-  }
 }
 
 function asRule({ field, operator, value }: Rule): Rule {
@@ -810,66 +753,6 @@ function newOutputKey(fields: Record<string, string>): string {
         expandable
         @update:model-value="change(node, { body: $event })"
       />
-    </template>
-
-    <template v-if="node.type === 'ip'">
-      <div class="field-group check-list">
-        <h3>查询站点</h3>
-        <UCheckbox
-          v-for="id in siteId.options"
-          :key="id"
-          :label="sites[id].name"
-          :model-value="node.sites.some((site) => site.id === id)"
-          :disabled="readonly"
-          @update:model-value="toggleSite(id, Boolean($event))"
-        />
-      </div>
-      <div v-for="config in node.sites" :key="config.id" class="site-config">
-        <div class="site-title">
-          <strong>{{ sites[config.id].name }}</strong>
-          <UButton
-            color="neutral"
-            variant="outline"
-            size="xs"
-            :loading="testing[config.id]"
-            :aria-label="'测试 ' + sites[config.id].name"
-            @click="test(config)"
-            >测试</UButton
-          >
-        </div>
-        <label :for="'mode-' + config.id">响应格式</label>
-        <USelect
-          :id="'mode-' + config.id"
-          class="full-width"
-          :model-value="config.mode"
-          :items="siteModeOptions(config)"
-          :disabled="
-            readonly || !('text' in sites[config.id]) || (config.mode === 'text' && !('json' in sites[config.id]))
-          "
-          @update:model-value="
-            changeSite(config, {
-              mode: $event as SiteConfig['mode'],
-              path: config.path || createSiteConfig(config.id, 'json').path
-            })
-          "
-        />
-        <template v-if="config.mode === 'json'">
-          <label :for="'path-' + config.id">JSONPath</label>
-          <UInput
-            :id="'path-' + config.id"
-            :model-value="config.path"
-            :maxlength="200"
-            :disabled="readonly"
-            :aria-invalid="Boolean(pathError(config))"
-            :aria-describedby="pathError(config) ? 'path-error-' + config.id : undefined"
-            class="full-width"
-            @update:model-value="changeSite(config, { path: String($event) })"
-          />
-          <p v-if="pathError(config)" :id="'path-error-' + config.id" class="field-error" role="alert">
-            {{ pathError(config) }}
-          </p>
-        </template>
-      </div>
     </template>
 
     <template v-if="node.type === 'fileWatch'">

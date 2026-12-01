@@ -302,7 +302,7 @@ describe('运行记录', () => {
 })
 
 describe('本地数据', () => {
-  it('跳过损坏的流程、组件和排队任务并继续启动', async () => {
+  it('跳过损坏的流程和排队任务并继续启动', async () => {
     const file = await storageFile()
     const initial = new Storage(file)
     await initial.open()
@@ -314,19 +314,17 @@ describe('本地数据', () => {
       JSON.stringify({
         ...initial.state,
         workflows: [good, { ...good, id: 'bad', name: '坏流程', nodes: brokenNodes }],
-        components: [{ id: 'c1', name: '坏组件', config: { type: 'unknown' } }],
-        queue: [{ id: 'q1', flow: { ...good, id: 'bad2', nodes: brokenNodes }, payload: {} }]
+        queue: [{ id: 'q1', entryNodeId: 'start', flow: { ...good, id: 'bad2', nodes: brokenNodes }, payload: {} }]
       })
     )
     const messages: string[] = []
     const store = new Storage(file, undefined, (message) => messages.push(message))
     await store.open()
     expect(store.state.workflows.map((flow) => flow.id)).toEqual(['good'])
-    expect(store.state.components).toEqual([])
     expect(store.state.queue).toEqual([])
-    expect(messages).toHaveLength(3)
+    expect(messages).toHaveLength(2)
     expect(messages[0]).toContain('「坏流程」')
-    expect(messages[2]).toContain('已丢弃')
+    expect(messages[1]).toContain('已丢弃')
   })
 
   it('启动时把进行中的运行标记为中断并清理排队任务的运行关联', async () => {
@@ -351,7 +349,7 @@ describe('本地数据', () => {
       JSON.stringify({
         ...initial.state,
         workflows: [flow],
-        queue: [{ id: 'task', flow, payload: {}, allowDisabled: false, runId: 'run-1' }],
+        queue: [{ id: 'task', entryNodeId: 'start', flow, payload: {}, allowDisabled: false, runId: 'run-1' }],
         runs: [running]
       })
     )
@@ -384,6 +382,7 @@ describe('本地数据', () => {
         queue: [
           {
             id: 'task',
+            entryNodeId: 'start',
             flow,
             payload: { triggeredAt: '2026-11-20T00:00:00.000Z' },
             allowDisabled: false,

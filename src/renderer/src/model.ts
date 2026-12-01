@@ -2,7 +2,7 @@ import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { useToast } from '@nuxt/ui/composables/useToast'
 import type { Desktop, Run, Snapshot } from '../../shared/ipc'
-import { executionEntries, nodeLabel, type FlowNode, type Graph, type NodeComponent } from '../../shared/workflow'
+import { executionEntries, nodeLabel, type FlowNode, type Graph } from '../../shared/workflow'
 
 declare global {
   interface Window {
@@ -39,10 +39,11 @@ export const runLabels: Record<Run['status'], string> = {
 
 export { nodeIcons } from './node-icons'
 export const nodeDragType = 'application/x-khooks-node'
-export type LibraryNode = FlowNode['type'] | NodeComponent
+export type SubWorkflowEntry = { id: string; name: string; args: Record<string, string> }
+export type LibraryNode = FlowNode['type'] | SubWorkflowEntry
 
 export function nodeDragKey(source: LibraryNode): string {
-  return typeof source === 'string' ? source : `component:${source.id}`
+  return typeof source === 'string' ? source : `call:${source.id}`
 }
 
 export function entryOptions(graph: Graph) {

@@ -1,9 +1,7 @@
-import { isIPv4 } from 'node:net'
 import { isDeepStrictEqual } from 'node:util'
 import { JSONPath } from 'jsonpath-plus'
 import { publicIpWorkflowId } from '../shared/builtin-workflows'
-import { parseHttpUrl, sites, type FlowNode, type Graph, type SiteConfig } from '../shared/workflow'
-import type { IpSample, SiteResult } from '../shared/ipc'
+import { parseHttpUrl, type FlowNode, type Graph } from '../shared/workflow'
 
 export type Fetch = (url: string | URL, init?: RequestInit) => Promise<Response>
 export const contentLimit = 256 * 1024
@@ -111,66 +109,6 @@ export async function readText(response: Response, limit: number): Promise<strin
   }
 }
 
-export function parseIp(source: string, config: SiteConfig): string {
-  const site = sites[config.id]
-  let value: unknown = source.trim()
-  if (config.mode === 'json') {
-    let matches: unknown[]
-    try {
-      if (!config.path.trim().startsWith('$')) throw new Error()
-      matches = JSONPath<unknown[]>({ path: config.path.trim(), json: JSON.parse(source), eval: false, wrap: true })
-    } catch {
-      throw new Error('响应不是有效 JSON，或 JSONPath 无法解析')
-    }
-    if (matches.length !== 1) throw new Error('JSONPath 必须匹配一个值')
-    value = matches[0]
-  } else if ('ipPattern' in site) {
-    value = site.ipPattern.exec(source.trim())?.[1]
-  }
-  if (typeof value !== 'string' || !isIPv4(value.trim())) throw new Error('站点未返回有效 IPv4')
-  return value.trim()
-}
-
-export async function probe(config: SiteConfig, fetcher: Fetch = fetch, timeout = 5000): Promise<SiteResult> {
-  const site = sites[config.id]
-  const url = 'json' in site && (config.mode === 'json' || !('text' in site)) ? site.json : site.text
-  const signal = AbortSignal.timeout(timeout)
-  try {
-    const response = await fetcher(url, { signal, redirect: 'error', cache: 'no-store' })
-    if (!response.ok) {
-      void response.body?.cancel().catch(() => {})
-      return { id: config.id, error: 'HTTP ' + response.status }
-    }
-    const content = await readText(response, 8192)
-    try {
-      return { id: config.id, ip: parseIp(content, config) }
-    } catch (error) {
-      return { id: config.id, error: (error as Error).message }
-    }
-  } catch {
-    return { id: config.id, error: signal.aborted ? '站点请求超时' : '无法读取站点响应' }
-  }
-}
-
-export function tally(results: SiteResult[], previousIp: string | null, checkedAt: string): IpSample {
-  const votes: Record<string, number> = {}
-  for (const result of results) {
-    if (result.ip) votes[result.ip] = (votes[result.ip] ?? 0) + 1
-  }
-  const count = Object.keys(votes).length
-  const winnerVotes = Math.max(0, ...Object.values(votes))
-  const winners = Object.keys(votes).filter((ip) => votes[ip] === winnerVotes)
-  return {
-    results,
-    distinctIpCount: count,
-    votes,
-    winnerIp: winners.length === 1 ? winners[0] : null,
-    winnerVotes,
-    previousIp,
-    checkedAt
-  }
-}
-
 const aiInstruction = `把用户请求转成一个 JSON 对象，格式为 {name,nodes,edges}。只返回 JSON。节点通用字段 {id,type,x,y}，id 用英文数字或连字符，x、y 为画布坐标且节点间隔至少 240 像素。触发器只有 manual、interval、fileWatch、system。节点类型：
 manual 无其他参数，输出 triggeredAt。
 interval 需要 seconds（1 到 86400）；可选 clock {time:"HH:mm",days?}，不填 days 表示每天，days 由 0（周日）到 6（周六）的数字组成。输出 triggeredAt。
@@ -272,7 +210,7 @@ export async function generateGraph(
 ): Promise<unknown> {
   const instruction = draft
     ? aiInstruction +
-      '\n用户消息中的 draft 是待修改的流程数据，按 request 修改并返回完整流程图。保留与修改无关的字段、节点标识、名称、坐标和连线。新增节点使用新的标识。草稿中的旧版公网 IP 节点只允许保留已有节点。'
+      '\n用户消息中的 draft 是待修改的流程数据，按 request 修改并返回完整流程图。保留与修改无关的字段、节点标识、名称、坐标和连线。新增节点使用新的标识。'
     : aiInstruction
   const content = draft ? JSON.stringify({ request: prompt, draft }) : prompt
   const response = await requestCompletion(

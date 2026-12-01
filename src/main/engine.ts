@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { setTimeout as wait } from 'node:timers/promises'
-import type { IpSample, Run, RunCall, RunStep, SiteResult } from '../shared/ipc'
-import { builtinWorkflow, createPublicIpQuery } from '../shared/builtin-workflows'
+import type { Run, RunCall, RunStep } from '../shared/ipc'
+import { builtinWorkflow } from '../shared/builtin-workflows'
 import {
   analyzeParallelScopes,
   changeConfig,
@@ -29,7 +29,7 @@ import {
 import { executeAction, tallyVotes } from './actions'
 import { collectBatch, type BatchResult } from './batch'
 import { watchFiles } from './file-watch'
-import { HttpError, pollHttp, samePollValue, tally, type AiOptions, type Fetch } from './network'
+import { HttpError, pollHttp, samePollValue, type AiOptions, type Fetch } from './network'
 import { Storage, type QueuedTask, type State } from './storage'
 import {
   preserveCallerEntries,
@@ -51,10 +51,7 @@ type Schedule = {
 type Job = QueuedTask & { durable?: boolean }
 type Active = { controller: AbortController; done: Promise<void> }
 type Sample = (state: State) => { payload: unknown } | undefined
-type Observation =
-  | { type: 'ip'; sample: IpSample }
-  | { type: 'httpPoll'; value: unknown }
-  | { type: 'valueChange'; fingerprint: string; value: unknown }
+type Observation = { type: 'httpPoll'; value: unknown } | { type: 'valueChange'; fingerprint: string; value: unknown }
 type CallOrigin = { anchor: string; fingerprint: string }
 type CallScope = CallOrigin & { path: string }
 type CalledBaseline = CallOrigin & { value: unknown }
@@ -397,10 +394,7 @@ export class Engine {
       for (const node of previous?.nodes.filter(isChangeNode) ?? []) {
         const current = currentChecks.get(node.id)
         if (current?.type === node.type && changeConfig(current) === changeConfig(node)) continue
-        const key = changeKey(flow.id, node.id)
-        delete draft.baselines[key]
-        delete draft.samples[key]
-        delete draft.pollBaselines[key]
+        delete draft.pollBaselines[changeKey(flow.id, node.id)]
       }
       if (previous) draft.workflows[draft.workflows.indexOf(previous)] = flow
       else draft.workflows.push(flow)
@@ -439,19 +433,12 @@ export class Engine {
         throw new Error('该子工作流仍被其他流程引用')
       draft.workflows = draft.workflows.filter((item) => item.id !== id)
       draft.queue = draft.queue.filter((item) => item.flow.id !== id)
-      delete draft.baselines[id]
-      delete draft.samples[id]
-      delete draft.pollBaselines[id]
       for (const key of Object.keys(draft.pollBaselines)) {
         if (key.startsWith(`${id}.call.`)) delete draft.pollBaselines[key]
       }
       for (const node of flow?.nodes.filter(isChangeNode) ?? []) {
-        const key = changeKey(id, node.id)
-        delete draft.baselines[key]
-        delete draft.samples[key]
-        delete draft.pollBaselines[key]
+        delete draft.pollBaselines[changeKey(id, node.id)]
       }
-      delete draft.clockDates[id]
       for (const key of Object.keys(draft.clockDates)) {
         if (key.startsWith(`${id}.`)) delete draft.clockDates[key]
       }
@@ -461,7 +448,7 @@ export class Engine {
   async run(
     id: string,
     draft?: Graph,
-    intent: 'saved' | 'preview' | 'legacy' = 'legacy',
+    intent: 'saved' | 'preview' = 'saved',
     inputs: Record<string, unknown> = {},
     entryNodeId?: string,
     waitForCompletion = true
@@ -482,7 +469,6 @@ export class Engine {
     if (error) throw new Error(error)
     const entry = executionEntry(flow, entryNodeId)
     if (!entry) throw new Error('请选择本次运行的有效入口')
-    if (intent === 'legacy' && !preview && isTrigger(entry) && !saved.enabled) throw new Error('请先启用流程')
     if (preview && saved.enabled) throw new Error('请先停用流程')
     if ((preview || (saved.busyPolicy ?? 'skip') === 'skip') && (this.busy.has(id) || this.ready.has(id))) {
       throw new Error('流程正在执行')
@@ -519,6 +505,7 @@ export class Engine {
           if (!current || (!options.manual && !current.enabled)) return
           const schedule = options.schedule
           const entryNodeId = schedule?.entryNodeId ?? options.entryNodeId
+          if (!entryNodeId) return
           if (schedule) {
             if (this.schedules.get(changeKey(id, schedule.entryNodeId)) !== schedule) return
             const trigger = current.nodes.find((node) => node.id === entryNodeId)
@@ -686,25 +673,6 @@ export class Engine {
       const remember = (observation: Observation, value: unknown) => {
         if (call && calledKey) changes.set(calledKey, { anchor: call.anchor, fingerprint: call.fingerprint, value })
         else observations.set(node, observation)
-      }
-      if (node.type === 'ip') {
-        // 旧节点保留字段和基线，查询由同一份内置工作流执行。
-        const query = createPublicIpQuery(node.sites)
-        const result = await executeGraph(query, executionEntry(query)!, {}, async () => {})
-        signal.throwIfAborted()
-        const rows = result.collected.get('count')
-        const results: SiteResult[] = node.sites.map(({ id }, index) => {
-          const row = rows?.[index]
-          return row?.error === undefined && typeof row?.value === 'string'
-            ? { id, ip: row.value }
-            : { id, error: row?.error ?? result.error ?? '未取得站点结果' }
-        })
-        const previousIp =
-          (call ? (knownCalled ? (called.value as string) : null) : matches ? state.baselines[key] : undefined) ?? null
-        const sample = tally(results, previousIp, new Date().toISOString())
-        if (!call || sample.winnerIp) remember({ type: 'ip', sample }, sample.winnerIp)
-        if (!sample.winnerIp) throw new Error('未能确定公网 IPv4')
-        return { ...sample, changed: previousIp !== null && previousIp !== sample.winnerIp }
       }
       if (node.type === 'valueChange') {
         const value = renderExpression(node.value, outputs)
@@ -1068,17 +1036,13 @@ export class Engine {
             }
           }
           for (const [node, observation] of observations) {
-            if (!matchesChangeConfig(current, node)) continue
+            if (!matchesChangeConfig(current, node) || record.status !== 'success') continue
             const key = changeKey(flow.id, node.id)
-            if (observation.type === 'ip') {
-              draft.samples[key] = observation.sample
-              if (record.status === 'success' && observation.sample.winnerIp)
-                draft.baselines[key] = observation.sample.winnerIp
-            } else if (record.status === 'success' && observation.type === 'valueChange' && current) {
+            if (observation.type === 'valueChange' && current) {
               if (observation.fingerprint === valueFingerprint(current, node, live)) {
                 draft.pollBaselines[key] = { fingerprint: observation.fingerprint, value: observation.value }
               }
-            } else if (record.status === 'success' && observation.type === 'httpPoll') {
+            } else if (observation.type === 'httpPoll') {
               draft.pollBaselines[key] = observation.value
             }
           }

@@ -11,7 +11,6 @@ const props = defineProps<{
 const name = computed(() => props.data.node.name?.trim())
 const subtitle = computed(() => {
   const n = props.data.node
-  if (n.type === 'ip') return `${n.sites.length} 个站点`
   if (n.type === 'interval') return n.clock?.time ?? `每 ${n.seconds} 秒`
   if (n.type === 'http') return n.method
   return ''

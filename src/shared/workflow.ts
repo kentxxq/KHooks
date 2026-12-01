@@ -1,22 +1,5 @@
 import { z } from 'zod'
 
-export const sites = {
-  ipify: { name: 'ipify', text: 'https://api.ipify.org/', json: 'https://api.ipify.org/?format=json' },
-  aws: { name: 'AWS Check IP', text: 'https://checkip.amazonaws.com/' },
-  icanhazip: { name: 'icanhazip', text: 'https://ipv4.icanhazip.com/' },
-  ipip: { name: 'IPIP.NET', text: 'https://myip.ipip.net/', ipPattern: /^当前 IP[：:]\s*(\S+)/ },
-  pconline: { name: '太平洋网络', json: 'https://whois.pconline.com.cn/ipJson.jsp?json=true' },
-  oray: { name: '贝锐花生壳', text: 'https://ddns.oray.com/checkip', ipPattern: /^Current IP Address:\s*(\S+)/ },
-  kentxxq: { name: 'uni.kentxxq.com', json: 'https://uni.kentxxq.com/tools/ip' },
-  tencent: { name: '腾讯视频', text: 'https://vv.video.qq.com/checktime', ipPattern: /<ip>\s*([^<\s]+)\s*<\/ip>/ }
-} as const
-
-export const siteId = z.enum(Object.keys(sites) as (keyof typeof sites)[])
-export const siteConfig = z.strictObject({
-  id: siteId,
-  mode: z.enum(['text', 'json']),
-  path: z.string().max(200)
-})
 const id = z.string().regex(/^[\w-]{1,80}$/)
 const name = z.string().trim().min(1).max(100)
 const nodeBase = {
@@ -69,13 +52,6 @@ const nodeConfigs = [
   z.strictObject({ type: z.literal('manual') }),
   z.strictObject({ type: z.literal('interval'), seconds, clock: clock.optional() }),
   z.strictObject({
-    type: z.literal('ip'),
-    // 旧流程可能保存了间隔，执行频率由流程的触发器决定。
-    seconds: seconds.optional(),
-    sites: z.array(siteConfig).max(siteId.options.length),
-    ...actions
-  }),
-  z.strictObject({
     type: z.literal('fileWatch'),
     path,
     target: z.enum(['file', 'directory']),
@@ -83,7 +59,6 @@ const nodeConfigs = [
   }),
   z.strictObject({
     type: z.literal('httpPoll'),
-    seconds: seconds.optional(),
     url: z.string().max(4000),
     headers,
     jsonPath: z.string().max(200),
@@ -172,7 +147,6 @@ const nodeConfigs = [
 const [
   manual,
   interval,
-  ip,
   fileWatch,
   httpPoll,
   system,
@@ -196,7 +170,6 @@ const [
 export const nodeSchema = z.discriminatedUnion('type', [
   manual.extend(nodeBase),
   interval.extend(nodeBase),
-  ip.extend(nodeBase),
   fileWatch.extend(nodeBase),
   httpPoll.extend(nodeBase),
   system.extend(nodeBase),
@@ -217,14 +190,10 @@ export const nodeSchema = z.discriminatedUnion('type', [
   collect.extend(nodeBase),
   valueChange.extend(nodeBase)
 ])
-const componentInputSchema = z.strictObject({ name, config: z.discriminatedUnion('type', nodeConfigs) })
-export const componentSchema = componentInputSchema.extend({ id })
 
 const edgeSchema = z.strictObject({ id, from: id, to: id, port: z.enum(['next', 'yes', 'no', 'error']) })
 export const graphSchema = z.strictObject({
   name,
-  // 接受旧版保存的分类字段，执行时由入口节点决定启动方式。
-  kind: z.literal('subworkflow').optional(),
   nodes: z.array(nodeSchema),
   edges: z.array(edgeSchema)
 })
@@ -237,12 +206,8 @@ export type Graph = z.infer<typeof graphSchema>
 export type Workflow = z.infer<typeof workflowSchema>
 export type FlowNode = z.infer<typeof nodeSchema>
 export type TriggerNode = Extract<FlowNode, { type: 'manual' | 'interval' | 'fileWatch' | 'system' }>
-export type ChangeNode = Extract<FlowNode, { type: 'ip' | 'httpPoll' | 'valueChange' }>
-export type ComponentInput = z.infer<typeof componentInputSchema>
-export type NodeComponent = z.infer<typeof componentSchema>
+export type ChangeNode = Extract<FlowNode, { type: 'httpPoll' | 'valueChange' }>
 export type FlowEdge = z.infer<typeof edgeSchema>
-export type SiteConfig = z.infer<typeof siteConfig>
-export type SiteId = z.infer<typeof siteId>
 
 export function workflowReference(
   node: FlowNode
@@ -250,21 +215,9 @@ export function workflowReference(
   if (node.type === 'call') return node
 }
 
-export function nodeConfig(node: FlowNode): ComponentInput['config'] {
-  const { id: _id, x: _x, y: _y, name: _name, ...config } = node
-  return config
-}
-
-export function createSiteConfig(id: SiteId, mode?: SiteConfig['mode']): SiteConfig {
-  const site = sites[id]
-  const format = mode ?? ('text' in site ? 'text' : 'json')
-  return { id, mode: format, path: format === 'json' && 'json' in site ? '$.ip' : '' }
-}
-
 export const nodeNames = {
   manual: '手动触发',
   interval: '定时触发',
-  ip: '公网 IP 变化',
   fileWatch: '本地文件变化',
   httpPoll: 'HTTP 数据变化',
   system: 'Windows 本机事件',
@@ -301,8 +254,6 @@ export function createNode(type: FlowNode['type'], id: string, x: number, y: num
       return { ...base, type }
     case 'interval':
       return { ...base, type, seconds: 60 }
-    case 'ip':
-      return { ...base, type, sites: [] }
     case 'fileWatch':
       return { ...base, type, path: '', target: 'directory', events: ['added', 'changed', 'removed'] }
     case 'httpPoll':
@@ -349,11 +300,10 @@ export function isTrigger<T extends Pick<FlowNode, 'type'>>(node: T): node is T 
 }
 
 export function isChangeNode(node: FlowNode): node is ChangeNode {
-  return node.type === 'ip' || node.type === 'httpPoll' || node.type === 'valueChange'
+  return node.type === 'httpPoll' || node.type === 'valueChange'
 }
 
 export function changeConfig(node: ChangeNode): string {
-  if (node.type === 'ip') return JSON.stringify(node.sites)
   if (node.type === 'valueChange') return node.value
   return JSON.stringify([node.url, node.headers, node.jsonPath])
 }
@@ -427,69 +377,6 @@ export function replaceFieldRefs(
   return template.replace(templateField, (expression, path: string, offset: number) =>
     replace(path, expression, offset)
   )
-}
-
-export function mapNodeTemplates(node: NodeComponent['config'], map: (value: string) => string): void {
-  switch (node.type) {
-    case 'data':
-      node.value = map(node.value)
-      for (const field of node.mapping ?? []) field.value = map(field.value)
-      break
-    case 'fileWrite':
-      node.content = map(node.content)
-      node.path = map(node.path)
-      break
-    case 'fileRead':
-      node.path = map(node.path)
-      break
-    case 'llm':
-      node.system = map(node.system)
-      node.prompt = map(node.prompt)
-      break
-    case 'notification':
-      node.title = map(node.title)
-      node.body = map(node.body)
-      break
-    case 'http':
-      node.url = map(node.url)
-      for (const header of node.headers) header.value = map(header.value)
-      node.body = map(node.body)
-      break
-    case 'call':
-      node.args = Object.fromEntries(Object.entries(node.args).map(([key, value]) => [key, map(value)]))
-      break
-    case 'output':
-      node.fields = Object.fromEntries(Object.entries(node.fields).map(([key, value]) => [key, map(value)]))
-      break
-    case 'parallel':
-      node.items = map(node.items)
-      break
-    case 'vote':
-      node.items = map(node.items)
-      if (node.value !== undefined) node.value = map(node.value)
-      break
-    case 'collect':
-      node.value = map(node.value)
-      break
-    case 'extract':
-      node.value = map(node.value)
-      node.mode = map(node.mode)
-      node.selector = map(node.selector)
-      break
-    case 'valueChange':
-      node.value = map(node.value)
-      break
-  }
-}
-
-export function instantiateComponent(component: NodeComponent, id: string, x: number, y: number): FlowNode {
-  const node = { ...structuredClone(component.config), id, x, y, name: component.name }
-  if (node.type === 'condition') {
-    node.field = ''
-    for (const rule of node.group?.rules ?? []) rule.field = ''
-  }
-  mapNodeTemplates(node, (value) => replaceFieldRefs(value, () => ''))
-  return node
 }
 
 export function graphTopology(graph: Graph) {
@@ -720,7 +607,7 @@ export function validateWorkflow(graph: Graph): string | undefined {
   }
 
   function validateNodeConfig(
-    node: ComponentInput['config'],
+    node: FlowNode,
     validRef: (field: string) => boolean,
     inParallelCollector: boolean
   ): string | undefined {
@@ -751,12 +638,6 @@ export function validateWorkflow(graph: Graph): string | undefined {
       if (node.mode !== 'text' && node.mode !== 'json' && !exactFieldRef(node.mode))
         return '提取模式需选择文本、JSON 或上游字段'
       if (node.mode === 'json' && !fieldRefs(node.selector).length && !node.selector.trim().startsWith('$'))
-        return 'JSONPath 必须以 $ 开头'
-    }
-    if (node.type === 'ip') {
-      if (!node.sites.length || new Set(node.sites.map((site) => site.id)).size !== node.sites.length)
-        return '请选择至少一个站点，每个站点只能选择一次'
-      if (node.sites.some((site) => site.mode === 'json' && !site.path.trim().startsWith('$')))
         return 'JSONPath 必须以 $ 开头'
     }
     if (node.type === 'interval' && node.clock?.days && new Set(node.clock.days).size !== node.clock.days.length)
@@ -886,22 +767,6 @@ export function outputFields(
       ]
     case 'output':
       return []
-    case 'ip':
-      return [
-        { key: 'changed', label: '是否变化' },
-        { key: 'winnerIp', label: '现在的 IP' },
-        { key: 'previousIp', label: '之前的 IP' },
-        { key: 'distinctIpCount', label: '不同 IP 数量' },
-        { key: 'winnerVotes', label: '最高得票数' },
-        { key: 'checkedAt', label: '检测时间' },
-        { key: 'votes', label: 'IP 票数统计' },
-        { key: 'results', label: '全部站点结果' },
-        ...node.sites.flatMap((site, index) => [
-          { key: `results.${index}.id`, label: sites[site.id].name + ' · 站点标识' },
-          { key: `results.${index}.ip`, label: sites[site.id].name + ' · 返回 IP' },
-          { key: `results.${index}.error`, label: sites[site.id].name + ' · 错误信息' }
-        ])
-      ]
     case 'condition':
       return [{ key: 'matched', label: '条件是否满足' }]
     case 'http':

@@ -22,7 +22,6 @@ type Action = Exclude<
     type:
       | 'manual'
       | 'interval'
-      | 'ip'
       | 'fileWatch'
       | 'httpPoll'
       | 'system'

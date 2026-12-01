@@ -1,37 +1,33 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, toRaw, useTemplateRef, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, useTemplateRef, watch } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import { useToast } from '@nuxt/ui/composables/useToast'
 import type { Connection, XYPosition } from '@xyflow/vue'
 import {
   busyPolicies,
-  changeKey,
   createNode,
   executionEntries,
   inputOf,
-  instantiateComponent,
   isEntry,
   isTrigger,
   nodeNames,
-  sites,
   validateConnections,
   validateWorkflow,
   workflowSchema,
   type FlowEdge,
   type FlowNode,
-  type NodeComponent,
   type Workflow
 } from '../../../shared/workflow'
 import { builtinWorkflow, builtinWorkflows } from '../../../shared/builtin-workflows'
 import {
   copy,
-  dateTime,
   desktop,
   errorMessage,
   nodeDragKey,
   nodeDragType,
   useDesktop,
-  type LibraryNode
+  type LibraryNode,
+  type SubWorkflowEntry
 } from '../model'
 import { nodeIcons, nodeTones } from '../node-icons'
 import FlowCanvas from '../components/FlowCanvas.vue'
@@ -50,8 +46,7 @@ const flowCanvas = useTemplateRef<InstanceType<typeof FlowCanvas>>('flowCanvas')
 const selection = ref<{ nodes: string[]; edges: string[] }>({ nodes: [], edges: [] })
 const previewType = ref<FlowNode['type']>()
 const draggedNode = ref<LibraryNode>()
-const pending = ref<'save' | 'enable' | 'disable' | 'run' | 'component' | 'reload' | 'revise' | 'copy'>()
-const componentDraft = ref<{ name: string; node: FlowNode }>()
+const pending = ref<'save' | 'enable' | 'disable' | 'run' | 'reload' | 'revise' | 'copy'>()
 const copyName = ref<string>()
 const aiOpen = ref(false)
 const aiPrompt = ref('')
@@ -69,9 +64,6 @@ const node = computed(() =>
   selection.value.nodes.length === 1
     ? draft.value?.nodes.find((node) => node.id === selection.value.nodes[0])
     : undefined
-)
-const sample = computed(() =>
-  node.value?.type === 'ip' ? store.data?.samples[changeKey(String(route.params.id), node.value.id)] : undefined
 )
 const preview = computed(() => previewType.value && createNode(previewType.value, '', 0, 0))
 const hasEntry = computed(() => draft.value?.nodes.some(isEntry))
@@ -169,7 +161,7 @@ function updateSelection(current: typeof selection.value): void {
 
 function canAdd(type: FlowNode['type']): boolean {
   const flow = draft.value
-  if (!flow || locked.value || type === 'ip') return false
+  if (!flow || locked.value) return false
   if (type === 'input') return !hasEntry.value
   if (isTrigger({ type })) return !inputOf(flow)
   if (type === 'output') return !flow.nodes.some((node) => node.type === type)
@@ -177,7 +169,7 @@ function canAdd(type: FlowNode['type']): boolean {
 }
 
 function startDrag(event: DragEvent, source: LibraryNode): void {
-  const type = typeof source === 'string' ? source : source.config.type
+  const type = typeof source === 'string' ? source : 'call'
   if (!event.dataTransfer || !canAdd(type)) {
     event.preventDefault()
     return
@@ -188,7 +180,7 @@ function startDrag(event: DragEvent, source: LibraryNode): void {
 }
 
 function addNode(source: LibraryNode, position?: XYPosition): void {
-  const type = typeof source === 'string' ? source : source.config.type
+  const type = typeof source === 'string' ? source : 'call'
   const flow = draft.value
   if (!flow || !canAdd(type)) return
   const output = flow.nodes.find((item) => item.type === 'output')
@@ -211,7 +203,9 @@ function addNode(source: LibraryNode, position?: XYPosition): void {
     if (entries.length === 1) flow.edges.push({ id: crypto.randomUUID(), from: id, to: entries[0].id, port: 'next' })
   }
   flow.nodes.push(
-    typeof source === 'string' ? createNode(type, id, x, y) : instantiateComponent(toRaw(source), id, x, y)
+    typeof source === 'string'
+      ? createNode(type, id, x, y)
+      : { id, x, y, type: 'call', name: source.name, workflowId: source.id, args: { ...source.args } }
   )
   runPanelOpen.value = false
   select(id)
@@ -247,15 +241,6 @@ function changeNode(updated: FlowNode): void {
   draft.value.nodes = draft.value.nodes.map((item) => (item.id === updated.id ? updated : item))
 }
 
-function openComponentDialog(current: FlowNode): void {
-  if (locked.value) return
-  componentDraft.value = { name: current.name?.trim() || nodeNames[current.type], node: copy(current) }
-}
-
-function closeComponentDialog(): void {
-  if (!busy.value) componentDraft.value = undefined
-}
-
 function requestCopyBuiltin(): void {
   if (!builtin.value || busy.value) return
   const suffix = ' 副本'
@@ -277,22 +262,6 @@ async function confirmCopyBuiltin(): Promise<void> {
     copyName.value = undefined
     await store.refresh()
     await router.push({ name: 'editor', params: { id: flow.id } })
-  } catch (cause) {
-    toast.add({ title: errorMessage(cause), color: 'error' })
-  } finally {
-    pending.value = undefined
-  }
-}
-
-async function saveComponent(): Promise<void> {
-  const current = componentDraft.value
-  if (!current?.name.trim() || busy.value) return
-  const { id, x, y, name, ...config } = copy(current.node)
-  pending.value = 'component'
-  try {
-    await desktop.saveComponent({ name: current.name, config })
-    componentDraft.value = undefined
-    await store.refresh()
   } catch (cause) {
     toast.add({ title: errorMessage(cause), color: 'error' })
   } finally {
@@ -349,13 +318,13 @@ async function perform(
       await store.refresh()
     }
     if (action === 'run') {
-      const { id, name, kind, nodes, edges } = snapshot
+      const { id, name, nodes, edges } = snapshot
       const inputs: unknown = withInputs ? JSON.parse(previewInputs.value) : undefined
       if (withInputs && (!inputs || typeof inputs !== 'object' || Array.isArray(inputs)))
         throw new Error('运行参数需要 JSON 对象')
       const taskId = await desktop.run(
         id,
-        useSaved ? undefined : { name, kind, nodes, edges },
+        useSaved ? undefined : { name, nodes, edges },
         inputs as Record<string, unknown> | undefined,
         selection?.entryNodeId
       )
@@ -365,7 +334,6 @@ async function perform(
         runSelected.value = ''
         runPanelOpen.value = true
         previewType.value = undefined
-        sampleDrawerOpen.value = false
       }
       await store.refresh()
     }
@@ -440,7 +408,6 @@ async function reviseWorkflow(): Promise<void> {
 const busyPolicyOptions = Object.entries(busyPolicies).map(([value, label]) => ({ value, label }))
 const nodeSearch = ref('')
 const moreOpen = ref(false)
-const sampleDrawerOpen = ref(false)
 const inspectorDismissed = ref(false)
 const confirmDialog = ref<{
   title: string
@@ -451,9 +418,7 @@ const confirmDialog = ref<{
 const hasInspectorTarget = computed(() =>
   Boolean(preview.value || node.value || selection.value.nodes.length > 1 || selection.value.edges.length)
 )
-const showInspector = computed(
-  () => !runPanelOpen.value && !inspectorDismissed.value && (hasInspectorTarget.value || sampleDrawerOpen.value)
-)
+const showInspector = computed(() => !runPanelOpen.value && !inspectorDismissed.value && hasInspectorTarget.value)
 const filteredLibraryGroups = computed(() => {
   const q = nodeSearch.value.trim().toLowerCase()
   const groups = libraryGroups
@@ -465,44 +430,27 @@ const filteredLibraryGroups = computed(() => {
     }))
     .filter((group) => group.types.length > 0)
 })
-const componentGroups = computed(() => {
+const subWorkflows = computed<SubWorkflowEntry[]>(() => {
   const candidates = [...builtinWorkflows, ...(store.data?.workflows ?? [])]
-  const calls: NodeComponent[] = candidates.flatMap((flow) => {
+  const calls: SubWorkflowEntry[] = candidates.flatMap((flow) => {
     const input = inputOf(flow)
     if (flow.id === draft.value?.id || validateWorkflow(flow)) return []
     return [
       {
         id: flow.id,
         name: flow.name,
-        config: {
-          type: 'call',
-          workflowId: flow.id,
-          args: Object.fromEntries((input?.fields ?? []).map(({ key }) => [key, 'null']))
-        }
+        args: Object.fromEntries((input?.fields ?? []).map(({ key }) => [key, 'null']))
       }
     ]
   })
-  const components = (store.data?.components ?? []).filter(
-    (component) => component.config.type !== 'ip' && component.config.type !== 'call'
-  )
   const q = nodeSearch.value.trim().toLowerCase()
-  return [
-    { label: '组件', items: components },
-    { label: '子工作流', items: calls }
-  ]
-    .map(({ label, items }) => ({
-      label,
-      items: q
-        ? items.filter((c) => c.name.toLowerCase().includes(q) || nodeNames[c.config.type].toLowerCase().includes(q))
-        : items
-    }))
-    .filter(({ items }) => items.length)
+  if (!q) return calls
+  return calls.filter((item) => item.name.toLowerCase().includes(q) || nodeNames.call.toLowerCase().includes(q))
 })
 
 watch([() => selection.value.nodes.join(','), () => selection.value.edges.join(','), previewType], () => {
   if (hasInspectorTarget.value) {
     inspectorDismissed.value = false
-    sampleDrawerOpen.value = false
   }
 })
 
@@ -526,16 +474,8 @@ function resolveConfirm(ok: boolean): void {
   current.resolve(ok)
 }
 
-function toggleSampleDrawer(): void {
-  runPanelOpen.value = false
-  const next = !(sampleDrawerOpen.value && !inspectorDismissed.value)
-  sampleDrawerOpen.value = next
-  inspectorDismissed.value = !next
-}
-
 function closeInspector(): void {
   inspectorDismissed.value = true
-  sampleDrawerOpen.value = false
   previewType.value = undefined
   select('')
 }
@@ -595,27 +535,22 @@ async function arrangeCanvas(): Promise<void> {
               />
             </div>
           </div>
-          <div v-for="group in componentGroups" :key="group.label" class="library-group">
-            <h3>{{ group.label }}</h3>
-            <div
-              v-for="component in group.items"
-              :key="component.id"
-              class="library-item"
-              :data-tone="nodeTones[component.config.type]"
-            >
+          <div v-if="subWorkflows.length" class="library-group">
+            <h3>子工作流</h3>
+            <div v-for="item in subWorkflows" :key="item.id" class="library-item" :data-tone="nodeTones.call">
               <button
                 type="button"
                 class="library-preview library-component"
-                :disabled="!canAdd(component.config.type)"
-                :draggable="canAdd(component.config.type)"
-                :aria-label="'添加' + group.label + ' ' + component.name"
-                @click="addNode(component)"
-                @dragstart="startDrag($event, component)"
+                :disabled="!canAdd('call')"
+                :draggable="canAdd('call')"
+                :aria-label="'添加子工作流 ' + item.name"
+                @click="addNode(item)"
+                @dragstart="startDrag($event, item)"
                 @dragend="draggedNode = undefined"
               >
-                <span class="node-icon"><UIcon :name="nodeIcons[component.config.type]" mode="svg" /></span>
+                <span class="node-icon"><UIcon :name="nodeIcons.call" mode="svg" /></span>
                 <span class="node-titles">
-                  <span :title="component.name">{{ component.name }}</span>
+                  <span :title="item.name">{{ item.name }}</span>
                 </span>
                 <UIcon name="i-lucide-plus" class="library-plus ml-auto shrink-0" />
               </button>
@@ -673,16 +608,6 @@ async function arrangeCanvas(): Promise<void> {
             @click="aiOpen = true"
             >AI 修改</UButton
           >
-          <UTooltip v-if="sample" text="最近一次检测">
-            <UButton
-              :color="sampleDrawerOpen && !inspectorDismissed ? 'primary' : 'neutral'"
-              :variant="sampleDrawerOpen && !inspectorDismissed ? 'soft' : 'ghost'"
-              size="sm"
-              icon="i-lucide-history"
-              aria-label="最近一次检测"
-              @click="toggleSampleDrawer"
-            />
-          </UTooltip>
           <span class="toolbar-divider" aria-hidden="true" />
           <div v-if="hasTrigger || draft.enabled" class="enable-pill" :class="{ active: draft.enabled }">
             <span class="enable-dot" aria-hidden="true" />
@@ -793,18 +718,13 @@ async function arrangeCanvas(): Promise<void> {
           :run="runPanelOpen ? activeRun : undefined"
           :readonly="locked"
           :dragged-node="draggedNode"
-          :allow-save-component="!locked"
           :allow-arrange="!builtin"
           @update:selection="updateSelection"
           @connect="connect"
           @move="move"
           @drop-node="addNode"
-          @pane-click="
-            previewType = undefined;
-            sampleDrawerOpen = false
-          "
+          @pane-click="previewType = undefined"
           @remove-selection="removeSelection"
-          @save-component="openComponentDialog"
           @arrange="arrangeCanvas"
         />
       </section>
@@ -821,7 +741,7 @@ async function arrangeCanvas(): Promise<void> {
       <aside v-else-if="showInspector" class="inspector">
         <div class="panel-title">
           <UIcon name="i-lucide-sliders-horizontal" />
-          <span>{{ sampleDrawerOpen && !hasInspectorTarget ? '最近一次检测' : '节点配置' }}</span>
+          <span>节点配置</span>
           <UButton
             class="ml-auto"
             color="neutral"
@@ -904,39 +824,6 @@ async function arrangeCanvas(): Promise<void> {
               />
             </div>
           </div>
-          <div v-if="sample" class="inspector-content sample" data-testid="latest-ip">
-            <div class="section-row">
-              <h2>最近一次检测</h2>
-              <span class="muted">{{ dateTime(sample.checkedAt) }}</span>
-            </div>
-            <dl class="sample-metrics">
-              <div>
-                <dt>现在的 IP</dt>
-                <dd>{{ sample.winnerIp ?? '未确定' }}</dd>
-              </div>
-              <div>
-                <dt>之前的 IP</dt>
-                <dd>{{ sample.previousIp ?? '—' }}</dd>
-              </div>
-              <div>
-                <dt>不同 IP 数量</dt>
-                <dd>{{ sample.distinctIpCount }}</dd>
-              </div>
-            </dl>
-            <div v-for="result in sample.results" :key="result.id" class="sample-row">
-              <span>{{ sites[result.id].name }}</span>
-              <code v-if="result.ip">{{ result.ip }}</code>
-              <button
-                v-else
-                type="button"
-                class="error-text"
-                :aria-label="'查看 ' + sites[result.id].name + ' 的错误'"
-                @click="toast.add({ title: result.error, color: 'error' })"
-              >
-                查看错误
-              </button>
-            </div>
-          </div>
         </div>
       </aside>
     </div>
@@ -979,36 +866,6 @@ async function arrangeCanvas(): Promise<void> {
           :disabled="busy || !aiReady || !aiPrompt.trim()"
           :loading="pending === 'revise'"
           >发送草稿给 AI 修改</UButton
-        >
-      </template>
-    </UModal>
-    <UModal
-      :open="Boolean(componentDraft)"
-      title="另存为组件"
-      :close="!busy"
-      :dismissible="!busy"
-      @update:open="!$event && closeComponentDialog()"
-    >
-      <template #body>
-        <form v-if="componentDraft" id="component-form" class="fields" @submit.prevent="saveComponent">
-          <label for="component-name">组件名称</label>
-          <UInput
-            id="component-name"
-            v-model="componentDraft.name"
-            :maxlength="100"
-            :disabled="busy"
-            class="full-width"
-          />
-        </form>
-      </template>
-      <template #footer>
-        <UButton color="neutral" variant="outline" :disabled="busy" @click="closeComponentDialog">取消</UButton>
-        <UButton
-          type="submit"
-          form="component-form"
-          :disabled="!componentDraft?.name.trim() || busy"
-          :loading="pending === 'component'"
-          >保存组件</UButton
         >
       </template>
     </UModal>

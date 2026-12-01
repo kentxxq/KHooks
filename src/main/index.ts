@@ -16,15 +16,14 @@ import {
 import { autoUpdater } from 'electron-updater'
 import { mkdirSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
-import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { Engine } from './engine'
-import { generateGraph, probe, testAiService, type Fetch } from './network'
+import { generateGraph, testAiService, type Fetch } from './network'
 import { Storage } from './storage'
 import { WindowsEvents } from './windows-events'
-import { parseAiGraph, Workflows } from './workflows'
+import { parseRunnableGraph, Workflows } from './workflows'
 import { startWorkflowCli } from './workflow-cli'
-import { componentSchema, graphSchema, parseHttpUrl, siteConfig, zodMessage } from '../shared/workflow'
+import { graphSchema, parseHttpUrl, zodMessage } from '../shared/workflow'
 import type { Desktop, Invocation, Settings, Theme, Update } from '../shared/ipc'
 import {
   appUserModelId,
@@ -380,22 +379,13 @@ function registerIpc(): void {
   }
   bind('snapshot', async () => ({
     workflows: store.state.workflows,
-    samples: store.state.samples,
     runs: store.state.runs,
-    components: store.state.components,
     settings: getSettings(),
     update,
     version: app.getVersion()
   }))
   bind('save', (flow) => workflows.save(flow))
   bind('getWorkflow', async (id) => workflows.get(idSchema.parse(id)))
-  bind('saveComponent', async (input) => {
-    const component = componentSchema.parse({ ...input, id: randomUUID() })
-    if (component.config.type === 'ip') throw new Error('请使用内置「查询公网 IP」工作流')
-    await store.change((state) => {
-      state.components.push(component)
-    })
-  })
   bind('remove', (id) => engine.remove(idSchema.parse(id)))
   bind('enable', (id, enabled) => engine.enable(idSchema.parse(id), z.boolean().parse(enabled)))
   bind('run', (id, draft, inputs, entryNodeId) =>
@@ -420,7 +410,6 @@ function registerIpc(): void {
     })
     return result.filePaths[0]
   })
-  bind('probe', (config) => probe(siteConfig.parse(config), fetcher))
   bind('settings', async (input) => {
     // 设置 schema 拒绝时转译为中文,避免渲染层 toast 弹出 zod 英文 dump。
     const parsed = settingsInput.safeParse(input)
@@ -472,13 +461,13 @@ function registerIpc(): void {
   })
   bind('generate', async (value) => {
     const graph = await generateGraph(getAiOptions(), aiPrompt.parse(value), fetcher)
-    return workflows.createFromGraph(parseAiGraph(graph))
+    return workflows.createFromGraph(graph)
   })
   bind('revise', async (value, draft) => {
     const input = aiDraft.safeParse(draft)
     if (!input.success) throw new Error('当前草稿格式无效：' + zodMessage(input.error))
     const graph = await generateGraph(getAiOptions(), aiPrompt.parse(value), fetcher, input.data)
-    return parseAiGraph(graph, input.data)
+    return parseRunnableGraph(graph)
   })
   bind('update', async (action) => {
     if (!app.isPackaged || update.state === 'installing') return update

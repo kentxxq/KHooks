@@ -3,6 +3,7 @@ import { mkdir, mkdtemp } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { _electron as electron, expect, test, type ElectronApplication } from '@playwright/test'
+import { publicIpWorkflowId } from '../src/shared/builtin-workflows'
 
 const executablePath = process.env.KHOOKS_INSTALLED_EXECUTABLE
 const runDuplicate = promisify(execFile)
@@ -39,30 +40,36 @@ test('安装版关窗后与开发版并行运行，各自保持单实例和独�
     )
     await page.screenshot({ path: 'debug/tmpfile-AI-installed-settings.png' })
 
-    await page.evaluate(async () => {
+    await page.evaluate(async (queryWorkflowId) => {
       await window.khooks.save({
         id: 'installed-ip',
         name: '安装版轮询',
         enabled: false,
         nodes: [
-          { id: 'ip', type: 'ip', seconds: 1, sites: [{ id: 'ipify', mode: 'text', path: '' }], x: 0, y: 0 },
+          { id: 'timer', type: 'interval', seconds: 1, x: 0, y: 0 },
+          { id: 'ip', type: 'call', workflowId: queryWorkflowId, args: {}, x: 240, y: 0 },
           {
             id: 'condition',
             type: 'condition',
-            field: 'ip.distinctIpCount',
+            field: 'ip.winnerIp',
             operator: 'exists',
             value: '',
-            x: 240,
+            x: 480,
             y: 0
           }
         ],
-        edges: [{ id: 'edge', from: 'ip', to: 'condition', port: 'next' }]
+        edges: [
+          { id: 'e1', from: 'timer', to: 'ip', port: 'next' },
+          { id: 'e2', from: 'ip', to: 'condition', port: 'next' }
+        ]
       })
       await window.khooks.enable('installed-ip', true)
-    })
+    }, publicIpWorkflowId)
     await page.getByRole('link', { name: '流程', exact: true }).click()
     await page.getByRole('link', { name: /安装版轮询/ }).click()
-    await expect(page.getByTestId('latest-ip')).toContainText('203.0.113.10')
+    await expect
+      .poll(() => page.evaluate(async () => JSON.stringify((await window.khooks.snapshot()).runs[0]?.steps[1]?.output)))
+      .toContain('203.0.113.10')
 
     const main = await application.browserWindow(page)
     await main.evaluate((window) => window.close())
@@ -99,14 +106,18 @@ test('安装版关窗后与开发版并行运行，各自保持单实例和独�
       const state = globalThis as typeof globalThis & { fixtureIp: string }
       state.fixtureIp = ip
     }, '203.0.113.11')
-    await expect.poll(() => page.getByTestId('latest-ip').textContent()).toContain('203.0.113.11')
+    await expect
+      .poll(() => page.evaluate(async () => JSON.stringify((await window.khooks.snapshot()).runs[0]?.steps[1]?.output)))
+      .toContain('203.0.113.11')
     await dev.close()
     dev = undefined
     await application.evaluate((_, ip) => {
       const state = globalThis as typeof globalThis & { fixtureIp: string }
       state.fixtureIp = ip
     }, '203.0.113.12')
-    await expect.poll(() => page.getByTestId('latest-ip').textContent()).toContain('203.0.113.12')
+    await expect
+      .poll(() => page.evaluate(async () => JSON.stringify((await window.khooks.snapshot()).runs[0]?.steps[1]?.output)))
+      .toContain('203.0.113.12')
 
     await runDuplicate(executablePath!, ['--user-data-dir=' + profile], { windowsHide: true, timeout: 5000 })
     await expect.poll(() => main.evaluate((window) => window.isVisible())).toBe(true)

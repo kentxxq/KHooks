@@ -892,20 +892,6 @@ h3 {
 .field-group {
   margin-top: 10px;
 }
-.site-config {
-  background: var(--ui-bg-muted);
-  padding: 9px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  display: grid;
-  gap: 6px;
-}
-.site-title {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-}
 .header-fields {
   display: grid;
   grid-template-columns: 1fr 1fr auto;
@@ -913,55 +899,13 @@ h3 {
 }
 .code-input,
 .reference,
-.result-code,
-.sample-row code {
+.result-code {
   font-family: Consolas, monospace;
 }
 .reference {
   color: var(--dim);
   font-size: 11px;
   overflow-wrap: anywhere;
-}
-.sample {
-  border-top: 1px solid var(--line);
-}
-.sample .muted {
-  font-size: 11px;
-}
-.sample-metrics {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr)) auto;
-  gap: 6px;
-  margin: 11px 0 8px;
-}
-.sample-metrics > div {
-  background: var(--ui-bg-elevated);
-  border-radius: 7px;
-  padding: 7px;
-}
-.sample-metrics dt {
-  color: var(--dim);
-  font-size: 11px;
-}
-.sample-metrics dd {
-  font-size: 12px;
-  font-weight: 650;
-  overflow-wrap: anywhere;
-}
-.sample-row {
-  display: flex;
-  justify-content: space-between;
-  gap: 7px;
-  border-bottom: 1px solid var(--line);
-  padding: 6px 0;
-  font-size: 12px;
-}
-.sample-row code {
-  text-align: right;
-  overflow-wrap: anywhere;
-}
-.sample-row button {
-  cursor: pointer;
 }
 
 /* 运行结果 */

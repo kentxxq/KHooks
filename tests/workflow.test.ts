@@ -8,59 +8,8 @@ import {
   validateConnections,
   validateWorkflow,
   zodMessage,
-  type Graph,
-  type SiteConfig
+  type Graph
 } from '../src/shared/workflow'
-import { parseIp, tally } from '../src/main/network'
-
-const text: SiteConfig = { id: 'ipify', mode: 'text', path: '' }
-const json: SiteConfig = { ...text, mode: 'json', path: '$.data.ip' }
-
-describe('公网 IPv4 解析和投票', () => {
-  it('纯文本和 JSONPath 提取同一个有效 IPv4', () => {
-    expect(parseIp(' 203.0.113.10\n', text)).toBe('203.0.113.10')
-    expect(parseIp('{"data":{"ip":"203.0.113.10"}}', json)).toBe('203.0.113.10')
-  })
-
-  it('拒绝 IPv6、多匹配、无匹配及非字符串结果', () => {
-    expect(() => parseIp('2001:db8::1', text)).toThrow('有效 IPv4')
-    expect(() => parseIp('{"ips":["203.0.113.10","203.0.113.11"]}', { ...json, path: '$.ips[*]' })).toThrow(
-      '匹配一个值'
-    )
-    expect(() => parseIp('{}', json)).toThrow('匹配一个值')
-    expect(() => parseIp('{"data":{"ip":123}}', json)).toThrow('有效 IPv4')
-    expect(() => parseIp('["203.0.113.10"]', { ...json, path: '$[?(@.length)]' })).toThrow()
-  })
-
-  it('采信唯一最高票和单个成功站点，明确区分平票和全失败', () => {
-    const first = { id: 'ipify', ip: '203.0.113.10' } as const
-    const second = { id: 'aws', ip: '203.0.113.11' } as const
-    const third = { id: 'icanhazip', ip: first.ip } as const
-    const error = { id: 'aws', error: '超时' } as const
-    expect(tally([first, second, third], null, 'time')).toMatchObject({
-      results: [first, second, third],
-      distinctIpCount: 2,
-      winnerIp: first.ip,
-      winnerVotes: 2,
-      votes: { [first.ip]: 2, [second.ip]: 1 },
-      previousIp: null
-    })
-    expect(tally([first, error], second.ip, 'time')).toMatchObject({
-      winnerIp: first.ip,
-      previousIp: second.ip
-    })
-    expect(tally([first, second], first.ip, 'time')).toMatchObject({
-      winnerIp: null,
-      winnerVotes: 1,
-      previousIp: first.ip
-    })
-    expect(tally([error], first.ip, 'time')).toMatchObject({
-      winnerIp: null,
-      winnerVotes: 0,
-      distinctIpCount: 0
-    })
-  })
-})
 
 describe('图校验和字段求值', () => {
   const graph: Graph = {

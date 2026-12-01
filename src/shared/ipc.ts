@@ -1,15 +1,4 @@
-import type { ComponentInput, Graph, NodeComponent, SiteConfig, SiteId, Workflow } from './workflow'
-
-export type SiteResult = { id: SiteId; ip: string; error?: never } | { id: SiteId; ip?: never; error: string }
-export type IpSample = {
-  results: SiteResult[]
-  distinctIpCount: number
-  votes: Record<string, number>
-  winnerIp: string | null
-  winnerVotes: number
-  previousIp: string | null
-  checkedAt: string
-}
+import type { Graph, Workflow } from './workflow'
 
 export type RunSource = 'automatic' | 'manual' | 'preview'
 export type RunStep = {
@@ -69,8 +58,6 @@ export type Update = {
 }
 export type Snapshot = {
   workflows: Workflow[]
-  components: NodeComponent[]
-  samples: Record<string, IpSample>
   runs: Run[]
   settings: Settings
   update: Update
@@ -81,12 +68,10 @@ export interface Desktop {
   snapshot(): Promise<Snapshot>
   getWorkflow(id: string): Promise<Workflow | undefined>
   save(workflow: Workflow): Promise<void>
-  saveComponent(component: ComponentInput): Promise<void>
   remove(id: string): Promise<void>
   enable(id: string, enabled: boolean): Promise<void>
   run(id: string, draft?: Graph, inputs?: Record<string, unknown>, entryNodeId?: string): Promise<string | undefined>
   pickPath(target: 'file' | 'directory' | 'write'): Promise<string | undefined>
-  probe(site: SiteConfig): Promise<SiteResult>
   settings(settings: Omit<Settings, 'hasAiKey' | 'theme' | 'autoCheckUpdate'> & { aiKey?: string }): Promise<void>
   testAi(settings: { aiUrl: string; aiModel: string; aiKey?: string }): Promise<void>
   setTheme(theme: Theme): Promise<void>

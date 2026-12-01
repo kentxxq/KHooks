@@ -39,10 +39,8 @@ function chain(trigger: FlowNode, next: FlowNode = dataNode()): { nodes: FlowNod
   }
 }
 
-const site = { id: 'ipify', mode: 'text', path: '' } as const
-
 describe('manual 触发器', () => {
-  it('区分 legacy、saved 与 preview 三种运行方式', async () => {
+  it('区分 saved 与 preview 两种运行方式', async () => {
     const { store } = await createStore()
     const engine = createEngine({ store })
     const nodes: FlowNode[] = [
@@ -56,7 +54,6 @@ describe('manual 触发器', () => {
     }
     await engine.save(workflow('flow', graph.nodes, graph.edges))
 
-    await expect(engine.run('flow')).rejects.toThrow('请先启用流程')
     await engine.run('flow', undefined, 'saved')
     expect(store.state.runs[0]).toMatchObject({
       source: 'manual',
@@ -168,56 +165,6 @@ describe('interval 触发器', () => {
     await new Promise((done) => setTimeout(done, 1300))
     expect(store.state.runs).toHaveLength(0)
     expect(store.state.clockDates[changeKey('flow', 'clock')]).toBeUndefined()
-  })
-})
-
-describe('公网 IP 变化步骤', () => {
-  it('多站点平票时记录失败，唯一最高票才更新基线', async () => {
-    const { store } = await createStore()
-    let ipify = '203.0.113.10'
-    let aws = '203.0.113.11'
-    const fetcher = stubFetch((url) => new Response(url.hostname === 'api.ipify.org' ? ipify : aws))
-    const engine = createEngine({ store, fetcher })
-    const graph = chain({
-      id: 'ip',
-      type: 'ip',
-      x: 0,
-      y: 0,
-      sites: [site, { id: 'aws', mode: 'text', path: '' }]
-    })
-    graph.nodes.unshift({ id: 'manual', type: 'manual', x: -230, y: 0 })
-    graph.edges.unshift({ id: 'observe', from: 'manual', to: 'ip', port: 'next' })
-    const key = changeKey('flow', 'ip')
-    await engine.save(workflow('flow', graph.nodes, graph.edges))
-
-    await engine.run('flow', undefined, 'saved')
-    expect(store.state.runs[0]).toMatchObject({
-      status: 'failed',
-      steps: [{ nodeId: 'manual' }, { nodeId: 'ip', error: '未能确定公网 IPv4' }]
-    })
-    expect(store.state.samples[key]).toMatchObject({
-      winnerIp: null,
-      distinctIpCount: 2
-    })
-    expect(store.state.baselines[key]).toBeUndefined()
-
-    aws = ipify
-    await engine.run('flow', undefined, 'saved')
-    expect(store.state.runs[0].steps[1].output).toMatchObject({
-      previousIp: null,
-      winnerIp: ipify,
-      changed: false
-    })
-    expect(store.state.baselines[key]).toBe(ipify)
-
-    ipify = '203.0.113.12'
-    aws = ipify
-    await engine.run('flow', undefined, 'saved')
-    expect(store.state.runs[0].steps[1].output).toMatchObject({
-      previousIp: '203.0.113.10',
-      winnerIp: ipify,
-      changed: true
-    })
   })
 })
 
