@@ -29,6 +29,7 @@ export default defineConfig({
     ignorePatterns,
     jsPlugins: [{ name: 'vite-plus', specifier: 'vite-plus/oxlint-plugin' }],
     rules: {
+      'no-unused-vars': 'error',
       'vite-plus/prefer-vite-plus-imports': 'error'
     },
     options: {

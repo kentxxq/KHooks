@@ -9,7 +9,6 @@ import {
   executionEntries,
   executionEntry,
   graphSchema,
-  inputOf,
   isChangeNode,
   isTrigger,
   outputOf,
