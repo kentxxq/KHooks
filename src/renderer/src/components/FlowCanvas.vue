@@ -54,20 +54,11 @@ const boxSelecting = computed(() => !props.readonly && boxSelectionEnabled.value
 const menuOpen = ref(false)
 const contextSelection = shallowRef<CanvasSelection>()
 const menuItems = computed<ContextMenuItem[]>(() => {
-  const target = contextSelection.value
-  if (!target || !(target.nodes.length || target.edges.length)) return []
-  const items: ContextMenuItem[] = []
-  if (!props.readonly) {
-    items.push({
-      label: '删除所选',
-      icon: 'i-lucide-trash-2',
-      color: 'error',
-      onSelect: () => emit('removeSelection', target)
-    })
-  }
-  return items
+  const t = contextSelection.value
+  return !props.readonly && t && (t.nodes.length || t.edges.length)
+    ? [{ label: '删除所选', icon: 'i-lucide-trash-2', color: 'error', onSelect: () => emit('removeSelection', t) }]
+    : []
 })
-const fitInitially = props.graph.nodes.length > 0
 const parallelScopes = computed(() => analyzeParallelScopes(props.graph))
 const entryIds = computed(() => {
   if (!props.run) return new Set(executionEntries(props.graph).map(({ id }) => id))
@@ -78,14 +69,19 @@ const entryIds = computed(() => {
 type CanvasNode = Node<{ node: FlowNode; start: boolean; inLoop: boolean; active: boolean; failed: boolean }>
 const nodes = shallowRef<CanvasNode[]>([])
 const edges = shallowRef<Edge[]>([])
+
 watch(
-  () =>
-    props.graph.nodes.map((node) => {
+  [() => props.graph, () => props.run, entryIds, parallelScopes],
+  () => {
+    const prevMeasured = new Map(nodes.value.map((n) => [n.id, n.measured]))
+    nodes.value = props.graph.nodes.map((node) => {
       const step = props.run?.steps.find((item) => item.nodeId === node.id)
       return {
         id: node.id,
         type: 'card',
         position: { x: node.x, y: node.y },
+        measured: prevMeasured.get(node.id),
+        selected: selection.value.nodes.includes(node.id),
         data: {
           node,
           start: entryIds.value.has(node.id),
@@ -94,113 +90,67 @@ watch(
           failed: Boolean(step?.error)
         }
       }
-    }),
-  (items) => {
-    const previous = new Map(nodes.value.map((node) => [node.id, node.measured]))
-    nodes.value = items.map((node) => ({
-      ...node,
-      measured: previous.get(node.id),
-      selected: selection.value.nodes.includes(node.id)
+    })
+    edges.value = props.graph.edges.map((e) => ({
+      id: e.id,
+      source: e.from,
+      target: e.to,
+      sourceHandle: e.port,
+      targetHandle: 'in',
+      class: props.run?.edges.includes(e.id) ? 'execution-edge' : '',
+      type: 'workflow-line',
+      selected: selection.value.edges.includes(e.id)
     }))
   },
-  { immediate: true }
-)
-watch(
-  () =>
-    props.graph.edges.map((edge): Edge => ({
-      id: edge.id,
-      source: edge.from,
-      target: edge.to,
-      sourceHandle: edge.port,
-      targetHandle: 'in',
-      class: props.run?.edges.includes(edge.id) ? 'execution-edge' : '',
-      type: 'workflow-line'
-    })),
-  (items) => {
-    edges.value = items.map((edge) => ({ ...edge, selected: selection.value.edges.includes(edge.id) }))
-  },
-  { immediate: true }
+  { immediate: true, deep: true }
 )
 
-function syncSelection<T extends { id: string; selected?: boolean }>(items: T[], ids: string[]): T[] {
-  const isSelected = (item: T) => ids.includes(item.id)
-  if (items.every((item) => Boolean(item.selected) === isSelected(item))) return items
-  return items.map((item) => ({ ...item, selected: isSelected(item) }))
-}
-
-watch(selection, (current) => {
-  nodes.value = syncSelection(nodes.value, current.nodes)
-  edges.value = syncSelection(edges.value, current.edges)
+const syncSelected = <T extends { id: string; selected?: boolean }>(items: T[], ids: string[]) =>
+  items.every((i) => Boolean(i.selected) === ids.includes(i.id))
+    ? items
+    : items.map((i) => ({ ...i, selected: ids.includes(i.id) }))
+watch(selection, (cur) => {
+  nodes.value = syncSelected(nodes.value, cur.nodes)
+  edges.value = syncSelected(edges.value, cur.edges)
 })
 
-function select(items: { nodes: Node[]; edges: Edge[] }): void {
-  selection.value = {
-    nodes: items.nodes.map((node) => node.id),
-    edges: items.edges.map((edge) => edge.id)
-  }
-}
-
-function resetContextMenu(): void {
-  menuOpen.value = false
-  contextSelection.value = undefined
-}
-
-function changeContextMenu(open: boolean): void {
-  if (open && menuItems.value.length) menuOpen.value = true
-  else resetContextMenu()
-}
-
-function selectForContextMenu(kind: keyof CanvasSelection, id: string): void {
+function selectForContextMenu(kind: keyof CanvasSelection, id: string) {
   if (props.readonly) return
-  const current = selection.value
-  if (current[kind].includes(id)) {
-    contextSelection.value = current
-    return
-  }
-  const target = { nodes: [], edges: [], [kind]: [id] }
-  contextSelection.value = target
-  selection.value = target
+  if (selection.value[kind].includes(id)) return void (contextSelection.value = selection.value)
+  contextSelection.value = selection.value = { nodes: [], edges: [], [kind]: [id] }
 }
 
-function moveNodes(moved: Node[]): void {
-  emit(
-    'move',
-    moved.map((node) => ({ id: node.id, x: node.position.x, y: node.position.y }))
-  )
-}
-
-async function arrangeNodes(): Promise<void> {
+async function arrangeNodes() {
   const instance = flowInstance.value
   if (!instance || props.readonly || props.run || !canArrange.value) return
   const measurements = new Map<string, NodeGeometry>()
   for (const { id } of props.graph.nodes) {
     const node = instance.getInternalNode(id)
-    const width = node?.measured.width
-    const height = node?.measured.height
+    const { width, height } = node?.measured ?? {}
     if (!width || !height) continue
-    const bounds = node.internals.handleBounds
-    const input = bounds?.target?.find((handle) => handle.id === 'in')
-    const outputY = Object.fromEntries(
-      (bounds?.source ?? []).flatMap((handle) => (handle.id ? [[handle.id, handle.y + handle.height / 2]] : []))
-    )
-    measurements.set(id, { width, height, inputY: input && input.y + input.height / 2, outputY })
+    const bounds = node!.internals.handleBounds
+    const input = bounds?.target?.find((h) => h.id === 'in')
+    measurements.set(id, {
+      width,
+      height,
+      inputY: input && input.y + input.height / 2,
+      outputY: Object.fromEntries((bounds?.source ?? []).flatMap((h) => (h.id ? [[h.id, h.y + h.height / 2]] : [])))
+    })
   }
   emit('move', arrangeWorkflow(props.graph, measurements))
   await nextTick()
   await instance.fitView(fitOptions)
 }
-
 defineExpose({ canArrange, arrangeNodes })
 
-function allowDrop(event: DragEvent): void {
-  const transfer = event.dataTransfer
-  if (props.readonly || !props.draggedNode || !transfer?.types.includes(nodeDragType)) return
+function allowDrop(event: DragEvent) {
+  const t = event.dataTransfer
+  if (props.readonly || !props.draggedNode || !t?.types.includes(nodeDragType)) return
   event.preventDefault()
-  transfer.dropEffect = 'copy'
+  t.dropEffect = 'copy'
 }
-
 let placingNode = false
-async function dropNode(event: DragEvent): Promise<void> {
+async function dropNode(event: DragEvent) {
   const source = props.draggedNode
   if (
     props.readonly ||
@@ -210,13 +160,11 @@ async function dropNode(event: DragEvent): Promise<void> {
   )
     return
   event.preventDefault()
-  const position = flowInstance.value.screenToFlowPosition({ x: event.clientX, y: event.clientY })
   placingNode = true
-  emit('dropNode', source, position)
+  emit('dropNode', source, flowInstance.value.screenToFlowPosition({ x: event.clientX, y: event.clientY }))
   await nextTick()
   placingNode = false
 }
-
 watch(
   () => nodes.value.length,
   async () => {
@@ -225,6 +173,7 @@ watch(
     void flowInstance.value?.fitView(fitOptions)
   }
 )
+const tipCfg = { side: 'top' as const, sideOffset: 6 }
 </script>
 
 <template>
@@ -232,18 +181,25 @@ watch(
     :open="menuOpen && menuItems.length > 0"
     :items="menuItems"
     :disabled="readonly"
-    @update:open="changeContextMenu"
+    @update:open="
+      menuOpen = $event && menuItems.length > 0;
+      if (!menuOpen) contextSelection = undefined
+    "
   >
     <div
-      class="canvas"
+      class="canvas flex-1 min-h-0 relative overflow-hidden"
       :class="{ 'canvas-box-selection': boxSelecting }"
-      @contextmenu.capture="resetContextMenu"
+      @contextmenu.capture="
+        menuOpen = false;
+        contextSelection = undefined
+      "
       @dragover="allowDrop"
       @drop="dropNode"
     >
       <VueFlow
         v-model:nodes="nodes"
         v-model:edges="edges"
+        class="!absolute inset-0"
         :force-color-mode="store.data?.settings.theme"
         :nodes-draggable="!readonly"
         :nodes-connectable="!readonly"
@@ -256,44 +212,52 @@ watch(
         :delete-key-code="null"
         :min-zoom="0.2"
         :max-zoom="2"
-        :fit-view="fitInitially"
+        :fit-view="graph.nodes.length > 0"
         :fit-view-options="fitOptions"
         @init="flowInstance = $event"
         @connect="emit('connect', $event)"
-        @selection-change="select"
+        @selection-change="
+          selection = { nodes: $event.nodes.map((n: Node) => n.id), edges: $event.edges.map((e: Edge) => e.id) }
+        "
         @node-context-menu="selectForContextMenu('nodes', $event.node.id)"
         @edge-context-menu="selectForContextMenu('edges', $event.edge.id)"
         @selection-context-menu="contextSelection = selection"
         @pane-click="emit('paneClick')"
-        @node-drag-stop="moveNodes($event.nodes)"
+        @node-drag-stop="
+          emit(
+            'move',
+            $event.nodes.map((n: Node) => ({ id: n.id, x: n.position.x, y: n.position.y }))
+          )
+        "
       >
-        <template #node-card="props"><FlowCard :data="props.data" :selected="props.selected" /></template>
+        <template #node-card="p"><FlowCard :data="p.data" :selected="p.selected" /></template>
         <template #edge-workflow-line="edge">
           <SimpleBezierEdge v-if="edge.sourceX <= edge.targetX" v-bind="edge" />
           <SmoothStepEdge v-else v-bind="edge" />
         </template>
         <Background :gap="22" :size="1.2" />
         <Controls position="bottom-left" :show-interactive="false" :fit-view-options="fitOptions">
-          <UTooltip v-if="allowArrange" text="美化布局" :content="{ side: 'top', sideOffset: 6 }">
-            <ControlButton label="美化布局" :disabled="readonly || !canArrange" @click="emit('arrange')">
-              <UIcon name="i-lucide-layout-list" mode="svg" />
-            </ControlButton>
+          <UTooltip v-if="allowArrange" text="美化布局" :content="tipCfg">
+            <ControlButton label="美化布局" :disabled="readonly || !canArrange" @click="emit('arrange')"
+              ><UIcon name="i-lucide-layout-list" mode="svg"
+            /></ControlButton>
           </UTooltip>
-          <span v-if="!readonly" class="canvas-controls-divider" aria-hidden="true" />
-          <UTooltip v-if="!readonly" text="框选模式" :content="{ side: 'top', sideOffset: 6 }">
+          <span v-if="!readonly" class="w-px h-4 bg-[var(--line)] mx-[3px] flex-none" aria-hidden="true" />
+          <UTooltip v-if="!readonly" text="框选模式" :content="tipCfg">
             <ControlButton
               label="框选模式"
               :aria-pressed="boxSelecting"
               @click="boxSelectionEnabled = !boxSelectionEnabled"
-            >
-              <UIcon name="i-lucide-square-dashed-mouse-pointer" mode="svg" />
-            </ControlButton>
+              ><UIcon name="i-lucide-square-dashed-mouse-pointer" mode="svg"
+            /></ControlButton>
           </UTooltip>
         </Controls>
       </VueFlow>
-      <div v-if="!graph.nodes.length" class="canvas-empty">
-        <span class="empty-icon"><UIcon name="i-lucide-workflow" /></span>
-        从左侧添加触发器
+      <div
+        v-if="!graph.nodes.length"
+        class="absolute inset-0 grid place-content-center justify-items-center gap-[11px] pointer-events-none dim"
+      >
+        <span class="empty-icon"><UIcon name="i-lucide-workflow" /></span>从左侧添加触发器
       </div>
     </div>
   </UContextMenu>

@@ -1,20 +1,19 @@
 import { z } from 'zod'
 
-const id = z.string().regex(/^[\w-]{1,80}$/)
-const name = z.string().trim().min(1).max(100)
-const nodeBase = {
-  id,
+export const idSchema = z.string().regex(/^[\w-]{1,80}$/)
+const s = (n: number) => z.string().max(n)
+const base = {
+  id: idSchema,
   x: z.number(),
   y: z.number(),
   name: z
     .string()
     .trim()
     .max(100)
-    .transform((value) => value || undefined)
+    .transform((v) => v || undefined)
     .optional()
 }
 export const methods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'] as const
-export const operators = ['eq', 'ne', 'gt', 'gte', 'lt', 'lte', 'exists', 'contains', 'startsWith', 'endsWith'] as const
 export const busyPolicies = { skip: '忙碌跳过', queue: '持久排队', latest: '中断并运行最新事件' } as const
 export const fileEvents = { added: '新增', changed: '修改', removed: '删除' } as const
 const fileChangeFields = {
@@ -44,191 +43,88 @@ export const systemEvents = {
   screenOff: '屏幕关闭',
   screenOn: '屏幕点亮'
 } as const
-export const rule = z.strictObject({
-  field: z.string().max(300),
-  operator: z.enum(operators),
-  value: z.string().max(2000)
+const rule = z.strictObject({
+  field: s(300),
+  operator: z.enum(['eq', 'ne', 'gt', 'gte', 'lt', 'lte', 'exists', 'contains', 'startsWith', 'endsWith']),
+  value: s(2000)
 })
 export type Rule = z.infer<typeof rule>
 export const conversions = { keep: '保留类型', text: '文本', number: '数字', boolean: '布尔' } as const
-const keys = <T extends object>(labels: T) => Object.keys(labels) as (keyof T & string)[]
+const keys = <T extends object>(o: T) => Object.keys(o) as (keyof T & string)[]
 export const systemEventSchema = z.enum(keys(systemEvents))
-const format = z.enum(['text', 'json'])
-const path = z.string().max(4096)
-const headers = z.array(z.strictObject({ name: z.string().max(100), value: z.string().max(4000) })).max(30)
-const seconds = z.number().int().min(1).max(86400)
-const actions = { retry: z.strictObject({ count: z.number().int().min(1).max(3), seconds }).optional() }
-const clock = z.strictObject({
-  time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
-  days: z.array(z.number().int().min(0).max(6)).min(1).max(7).optional()
-})
 export const parameterTypes = ['string', 'number', 'boolean', 'object', 'array', 'json'] as const
-const fieldName = z.string().regex(/^[\w-]{1,80}$/)
-const fields = z.array(z.strictObject({ key: fieldName, type: z.enum(parameterTypes) })).max(50)
-const expressions = z.record(fieldName, z.string().max(32000)).refine((value) => Object.keys(value).length <= 50)
-const expression = z.string().max(32000)
-const nodeConfigs = [
-  z.strictObject({ type: z.literal('manual') }),
-  z.strictObject({ type: z.literal('interval'), seconds, clock: clock.optional() }),
-  z.strictObject({
-    type: z.literal('fileWatch'),
-    path,
+const fmt = z.enum(['text', 'json'])
+const hdrs = z.array(z.strictObject({ name: s(100), value: s(4000) })).max(30)
+const secs = z.number().int().min(1).max(86400)
+const retry = z.strictObject({ count: z.number().int().min(1).max(3), seconds: secs }).optional()
+const exprMap = z.record(idSchema, s(32000)).refine((v) => Object.keys(v).length <= 50)
+const nd = <T extends string, S extends z.ZodRawShape>(type: T, shape: S) =>
+  z.strictObject({ ...base, type: z.literal(type), ...shape })
+const act = <T extends string, S extends z.ZodRawShape>(type: T, shape: S) => nd(type, { ...shape, retry })
+
+const nodeSchema = z.discriminatedUnion('type', [
+  nd('manual', {}),
+  nd('interval', {
+    seconds: secs,
+    clock: z
+      .strictObject({
+        time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
+        days: z.array(z.number().int().min(0).max(6)).min(1).max(7).optional()
+      })
+      .optional()
+  }),
+  nd('fileWatch', {
+    path: s(4096),
     target: z.enum(['file', 'directory']),
     recursive: z.boolean().optional(),
     events: z.array(z.enum(keys(fileEvents))).max(3)
   }),
-  z.strictObject({
-    type: z.literal('httpPoll'),
-    url: z.string().max(4000),
-    headers,
-    jsonPath: z.string().max(200),
-    ...actions
-  }),
-  z.strictObject({ type: z.literal('system'), events: z.array(systemEventSchema).max(6) }),
-  z.strictObject({
-    type: z.literal('condition'),
+  act('httpPoll', { url: s(4000), headers: hdrs, jsonPath: s(200) }),
+  nd('system', { events: z.array(systemEventSchema).max(6) }),
+  act('condition', {
     ...rule.shape,
-    ...actions,
     group: z.strictObject({ match: z.enum(['all', 'any']), rules: z.array(rule).max(20) }).optional()
   }),
-  z.strictObject({ type: z.literal('delay'), seconds, ...actions }),
-  z.strictObject({
-    type: z.literal('data'),
-    value: z.string().max(32000),
-    ...actions,
+  act('delay', { seconds: secs }),
+  act('data', {
+    value: s(32000),
     mapping: z
-      .array(
-        z.strictObject({ key: z.string().max(200), value: z.string().max(32000), convert: z.enum(keys(conversions)) })
-      )
+      .array(z.strictObject({ key: s(200), value: s(32000), convert: z.enum(keys(conversions)) }))
       .max(50)
       .optional()
   }),
-  z.strictObject({
-    type: z.literal('notification'),
-    title: z.string().max(100),
-    body: z.string().max(1000),
-    ...actions
-  }),
-  z.strictObject({
-    type: z.literal('http'),
+  act('notification', { title: s(100), body: s(1000) }),
+  act('http', {
     method: z.enum(methods),
-    url: z.string().max(4000),
-    headers,
-    body: z.string().max(32000),
+    url: s(4000),
+    headers: hdrs,
+    body: s(32000),
     timeoutMs: z.number().int().min(1).max(60000).optional(),
-    noStore: z.boolean().optional(),
-    ...actions
+    noStore: z.boolean().optional()
   }),
-  z.strictObject({ type: z.literal('fileRead'), path, format, ...actions }),
-  z.strictObject({ type: z.literal('fileWrite'), path, format, content: z.string(), ...actions }),
-  z.strictObject({
-    type: z.literal('fileCopy'),
-    source: path,
-    destination: path,
-    overwrite: z.boolean(),
-    mirror: z.boolean(),
-    ...actions
-  }),
-  z.strictObject({
-    type: z.literal('llm'),
-    system: z.string().max(32000),
-    prompt: z.string().max(32000),
-    format,
-    ...actions
-  }),
-  z.strictObject({ type: z.literal('input'), fields }),
-  z.strictObject({ type: z.literal('output'), fields: expressions }),
-  z.strictObject({
-    type: z.literal('call'),
-    workflowId: id.or(z.literal('')),
-    entryNodeId: id.optional(),
-    args: expressions,
-    ...actions
-  }),
-  z.strictObject({
-    type: z.literal('parallel'),
-    items: expression,
-    ...actions
-  }),
-  z.strictObject({
-    type: z.literal('extract'),
-    value: expression,
-    mode: expression,
-    selector: expression,
-    check: z.enum(['none', 'ipv4']),
-    ...actions
-  }),
-  z.strictObject({
-    type: z.literal('vote'),
-    items: expression,
-    field: z.string().max(200),
-    value: expression.optional(),
-    ...actions
-  }),
-  z.strictObject({
-    type: z.literal('collect'),
-    value: expression,
-    ...actions
-  }),
-  z.strictObject({ type: z.literal('valueChange'), value: expression, ...actions })
-] as const
-const [
-  manual,
-  interval,
-  fileWatch,
-  httpPoll,
-  system,
-  condition,
-  delay,
-  data,
-  notification,
-  http,
-  fileRead,
-  fileWrite,
-  fileCopy,
-  llm,
-  input,
-  output,
-  call,
-  parallel,
-  extract,
-  vote,
-  collect,
-  valueChange
-] = nodeConfigs
-export const nodeSchema = z.discriminatedUnion('type', [
-  manual.extend(nodeBase),
-  interval.extend(nodeBase),
-  fileWatch.extend(nodeBase),
-  httpPoll.extend(nodeBase),
-  system.extend(nodeBase),
-  condition.extend(nodeBase),
-  delay.extend(nodeBase),
-  data.extend(nodeBase),
-  notification.extend(nodeBase),
-  http.extend(nodeBase),
-  fileRead.extend(nodeBase),
-  fileWrite.extend(nodeBase),
-  fileCopy.extend(nodeBase),
-  llm.extend(nodeBase),
-  input.extend(nodeBase),
-  output.extend(nodeBase),
-  call.extend(nodeBase),
-  parallel.extend(nodeBase),
-  extract.extend(nodeBase),
-  vote.extend(nodeBase),
-  collect.extend(nodeBase),
-  valueChange.extend(nodeBase)
+  act('fileRead', { path: s(4096), format: fmt }),
+  act('fileWrite', { path: s(4096), format: fmt, content: z.string() }),
+  act('fileCopy', { source: s(4096), destination: s(4096), overwrite: z.boolean(), mirror: z.boolean() }),
+  act('llm', { system: s(32000), prompt: s(32000), format: fmt }),
+  nd('input', { fields: z.array(z.strictObject({ key: idSchema, type: z.enum(parameterTypes) })).max(50) }),
+  nd('output', { fields: exprMap }),
+  act('call', { workflowId: idSchema.or(z.literal('')), entryNodeId: idSchema.optional(), args: exprMap }),
+  act('parallel', { items: s(32000) }),
+  act('extract', { value: s(32000), mode: s(32000), selector: s(32000), check: z.enum(['none', 'ipv4']) }),
+  act('vote', { items: s(32000), field: s(200), value: s(32000).optional() }),
+  act('collect', { value: s(32000) }),
+  act('valueChange', { value: s(32000) })
 ])
 
-const edgeSchema = z.strictObject({ id, from: id, to: id, port: z.enum(['next', 'yes', 'no', 'error']) })
 export const graphSchema = z.strictObject({
-  name,
+  name: z.string().trim().min(1).max(100),
   nodes: z.array(nodeSchema),
-  edges: z.array(edgeSchema)
+  edges: z.array(
+    z.strictObject({ id: idSchema, from: idSchema, to: idSchema, port: z.enum(['next', 'yes', 'no', 'error']) })
+  )
 })
 export const workflowSchema = graphSchema.extend({
-  id,
+  id: idSchema,
   enabled: z.boolean(),
   busyPolicy: z.enum(keys(busyPolicies)).optional()
 })
@@ -238,111 +134,77 @@ export type FlowNode = z.infer<typeof nodeSchema>
 export type TriggerNode = Extract<FlowNode, { type: 'manual' | 'interval' | 'fileWatch' | 'system' }>
 export type ChangeNode = Extract<FlowNode, { type: 'httpPoll' | 'valueChange' }>
 export type CallNode = Extract<FlowNode, { type: 'call' }>
-export type FlowEdge = z.infer<typeof edgeSchema>
+export type FlowEdge = Graph['edges'][number]
 
-export const nodeNames = {
-  manual: '手动触发',
-  interval: '定时触发',
-  fileWatch: '本地文件变化',
-  httpPoll: 'HTTP 数据变化',
-  system: 'Windows 本机事件',
-  condition: '条件分支',
-  http: 'HTTP 请求',
-  delay: '延时等待',
-  data: '设置数据',
-  notification: 'Windows 通知',
-  fileRead: '读取文件',
-  fileWrite: '写入文件',
-  fileCopy: '复制文件或文件夹',
-  llm: '大模型',
-  input: '输入',
-  output: '输出',
-  call: '子工作流',
-  parallel: '并行遍历',
-  extract: '提取数据',
-  vote: '计票',
-  collect: '汇总结果',
-  valueChange: '值变化'
-} satisfies Record<FlowNode['type'], string>
-
-export function nodeLabel(graph: Graph, node: FlowNode): string {
-  const name = node.name?.trim()
-  if (name) return name + ' · ' + nodeNames[node.type]
-  const siblings = graph.nodes.filter((item) => item.type === node.type)
-  const index = siblings.findIndex((item) => item.id === node.id)
-  return nodeNames[node.type] + (siblings.length > 1 ? ' ' + (index + 1) : '')
+type NodeType = FlowNode['type']
+const trigOut = { triggeredAt: '触发时间' }
+const specs: Record<NodeType, [string, Record<string, unknown>, Record<string, string>?]> = {
+  manual: ['手动触发', {}, trigOut],
+  interval: ['定时触发', { seconds: 60 }, trigOut],
+  fileWatch: [
+    '本地文件变化',
+    { path: '', target: 'directory', recursive: false, events: ['added', 'changed', 'removed'] },
+    { watchPath: '监听路径', detectedAt: '检测时间', changes: '变化列表' }
+  ],
+  httpPoll: [
+    'HTTP 数据变化',
+    { url: '', headers: [], jsonPath: '' },
+    { changed: '是否变化', previous: '旧值', value: '新值', status: 'HTTP 状态码', triggeredAt: '检测时间' }
+  ],
+  system: [
+    'Windows 本机事件',
+    { events: [] },
+    { event: '系统事件', state: '状态', appId: '应用标识', triggeredAt: '触发时间' }
+  ],
+  condition: ['条件分支', { field: '', operator: 'eq', value: '' }, { matched: '条件是否满足' }],
+  http: [
+    'HTTP 请求',
+    { method: 'GET', url: '', headers: [], body: '' },
+    { status: 'HTTP 状态码', body: '响应内容', headers: '响应头' }
+  ],
+  delay: ['延时等待', { seconds: 5 }, { seconds: '等待秒数' }],
+  data: ['设置数据', { value: '{}', mapping: [{ key: '', value: '', convert: 'keep' }] }],
+  notification: ['Windows 通知', { title: '', body: '' }, { sent: '通知是否已发送' }],
+  fileRead: ['读取文件', { path: '', format: 'text' }, { path: '文件路径', content: '文件内容' }],
+  fileWrite: ['写入文件', { path: '', format: 'text', content: '' }, { path: '文件路径', bytes: '写入字节数' }],
+  fileCopy: [
+    '复制文件或文件夹',
+    { source: '', destination: '', overwrite: false, mirror: false },
+    { source: '源路径', destination: '目标路径', isDirectory: '是否目录' }
+  ],
+  llm: ['大模型', { system: '', prompt: '', format: 'text' }, { value: '模型输出' }],
+  input: ['输入', { fields: [] }],
+  output: ['输出', { fields: {} }, {}],
+  call: ['子工作流', { workflowId: '', args: {} }],
+  parallel: ['并行遍历', { items: '[]' }],
+  extract: ['提取数据', { value: 'null', mode: 'text', selector: '', check: 'none' }, { value: '提取值' }],
+  vote: [
+    '计票',
+    { items: '[]', field: '' },
+    { winner: '最高票值', winnerVotes: '最高票数', votes: '票数统计', results: '各项结果' }
+  ],
+  collect: ['汇总结果', { value: 'null' }, { values: '成功结果列表', results: '全部结果明细' }],
+  valueChange: ['值变化', { value: 'null' }, { value: '新值', previous: '旧值', changed: '是否变化' }]
 }
 
-export function createNode(type: FlowNode['type'], id: string, x: number, y: number): FlowNode {
-  const base = { id, x, y }
-  switch (type) {
-    case 'manual':
-      return { ...base, type }
-    case 'interval':
-      return { ...base, type, seconds: 60 }
-    case 'fileWatch':
-      return { ...base, type, path: '', target: 'directory', recursive: false, events: ['added', 'changed', 'removed'] }
-    case 'httpPoll':
-      return { ...base, type, url: '', headers: [], jsonPath: '' }
-    case 'system':
-      return { ...base, type, events: [] }
-    case 'condition':
-      return { ...base, type, field: '', operator: 'eq', value: '' }
-    case 'http':
-      return { ...base, type, method: 'GET', url: '', headers: [], body: '' }
-    case 'delay':
-      return { ...base, type, seconds: 5 }
-    case 'data':
-      return { ...base, type, value: '{}', mapping: [{ key: '', value: '', convert: 'keep' }] }
-    case 'notification':
-      return { ...base, type, title: '', body: '' }
-    case 'fileRead':
-      return { ...base, type, path: '', format: 'text' }
-    case 'fileWrite':
-      return { ...base, type, path: '', format: 'text', content: '' }
-    case 'fileCopy':
-      return { ...base, type, source: '', destination: '', overwrite: false, mirror: false }
-    case 'llm':
-      return { ...base, type, system: '', prompt: '', format: 'text' }
-    case 'input':
-      return { ...base, type, fields: [] }
-    case 'output':
-      return { ...base, type, fields: {} }
-    case 'call':
-      return { ...base, type, workflowId: '', args: {} }
-    case 'parallel':
-      return { ...base, type, items: '[]' }
-    case 'extract':
-      return { ...base, type, value: 'null', mode: 'text', selector: '', check: 'none' }
-    case 'vote':
-      return { ...base, type, items: '[]', field: '' }
-    case 'collect':
-      return { ...base, type, value: 'null' }
-    case 'valueChange':
-      return { ...base, type, value: 'null' }
-  }
+export const nodeNames = Object.fromEntries(Object.entries(specs).map(([t, [n]]) => [t, n])) as Record<NodeType, string>
+export function nodeLabel(graph: Graph, item: FlowNode): string {
+  const custom = item.name?.trim()
+  if (custom) return `${custom} · ${nodeNames[item.type]}`
+  const siblings = graph.nodes.filter((e) => e.type === item.type)
+  return nodeNames[item.type] + (siblings.length > 1 ? ` ${siblings.findIndex((e) => e.id === item.id) + 1}` : '')
 }
-
-export function isTrigger<T extends Pick<FlowNode, 'type'>>(node: T): node is T & Pick<TriggerNode, 'type'> {
-  return node.type === 'manual' || node.type === 'interval' || node.type === 'fileWatch' || node.type === 'system'
-}
-
-export function isChangeNode(node: FlowNode): node is ChangeNode {
-  return node.type === 'httpPoll' || node.type === 'valueChange'
-}
-
-export function changeConfig(node: ChangeNode): string {
-  if (node.type === 'valueChange') return node.value
-  return JSON.stringify([node.url, node.headers, node.jsonPath])
-}
-
-export function inputOf(graph: Graph) {
-  return graph.nodes.find((node) => node.type === 'input')
-}
-
-export function outputOf(graph: Graph) {
-  return graph.nodes.find((node) => node.type === 'output')
-}
+export const createNode = (type: NodeType, id: string, x: number, y: number): FlowNode =>
+  ({ id, x, y, type, ...structuredClone(specs[type][1]) }) as FlowNode
+export const isTrigger = <T extends Pick<FlowNode, 'type'>>(i: T): i is T & Pick<TriggerNode, 'type'> =>
+  i.type === 'manual' || i.type === 'interval' || i.type === 'fileWatch' || i.type === 'system'
+export const isChangeNode = (i: FlowNode): i is ChangeNode => i.type === 'httpPoll' || i.type === 'valueChange'
+export const changeConfig = (i: ChangeNode): string =>
+  i.type === 'valueChange' ? i.value : JSON.stringify([i.url, i.headers, i.jsonPath])
+export const inputOf = (g: Graph) => g.nodes.find((i) => i.type === 'input')
+export const outputOf = (g: Graph) => g.nodes.find((i) => i.type === 'output')
+export const isEntry = (i: Pick<FlowNode, 'type'>) => isTrigger(i) || i.type === 'input'
+export const changeKey = (flowId: string, nodeId: string) => `${flowId}.${nodeId}`
 
 export function executionEntries(graph: Graph): FlowNode[] {
   const explicit = graph.nodes.filter(isEntry)
@@ -351,159 +213,106 @@ export function executionEntries(graph: Graph): FlowNode[] {
   const roots = graph.nodes.filter(({ id }) => !incoming.has(id))
   return roots.length === 1 ? roots : []
 }
-
 export function executionEntry(graph: Graph, entryNodeId?: string): FlowNode | undefined {
   const entries = executionEntries(graph)
   return entryNodeId === undefined
     ? entries.length === 1
       ? entries[0]
       : undefined
-    : entries.find(({ id }) => id === entryNodeId)
+    : entries.find((e) => e.id === entryNodeId)
 }
 
-export function isEntry(node: Pick<FlowNode, 'type'>): boolean {
-  return isTrigger(node) || node.type === 'input'
-}
-
-export function changeKey(flowId: string, nodeId: string): string {
-  return `${flowId}.${nodeId}`
-}
-
-export function isAbsoluteFilePath(value: string): boolean {
-  return /^(?:[a-z]:[\\/]|\\\\[^\\]+\\[^\\]+|\/)/i.test(value)
-}
-
+const isAbsoluteFilePath = (v: string) => /^(?:[a-z]:[\\/]|\\\\[^\\]+\\[^\\]+|\/)/i.test(v)
 export function parseHttpUrl(value: string): URL {
   const url = new URL(value)
-  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password)
     throw new Error('请输入 HTTP(S) 地址，凭据请填在请求头中')
-  }
   return url
 }
 
 const fieldSyntax = /^[\w-]+(?:\.[\w-]+)+$/
 const templateField = /@\{([\w.-]+)\}/g
-const exactTemplateField = new RegExp('^' + templateField.source + '$')
-
-export function formatFieldRef(path: string): string {
-  return '@{' + path + '}'
+const exactTemplateField = new RegExp(`^${templateField.source}$`)
+export const formatFieldRef = (ref: string) => `@{${ref}}`
+export const exactFieldRef = (t: string): string | undefined => {
+  const m = exactTemplateField.exec(t)
+  return m?.[0] === t ? m[1] : undefined
 }
+const fieldRefs = (t: string) => Array.from(t.matchAll(templateField), (m) => m[1])
+export const replaceFieldRefs = (t: string, fn: (ref: string, expr: string, offset: number) => string) =>
+  t.replace(templateField, (expr, ref: string, offset: number) => fn(ref, expr, offset))
 
-export function exactFieldRef(template: string): string | undefined {
-  const match = exactTemplateField.exec(template)
-  return match?.[0] === template ? match[1] : undefined
-}
-
-export function fieldRefs(template: string): string[] {
-  return Array.from(template.matchAll(templateField), (match) => match[1])
-}
-
-export function replaceFieldRefs(
-  template: string,
-  replace: (path: string, expression: string, offset: number) => string
-): string {
-  return template.replace(templateField, (expression, path: string, offset: number) =>
-    replace(path, expression, offset)
-  )
+export function adjacency(graph: Graph) {
+  const byId = new Map(graph.nodes.map((i) => [i.id, i]))
+  const incoming = new Map(graph.nodes.map(({ id }) => [id, [] as string[]]))
+  const outgoing = new Map(graph.nodes.map(({ id }) => [id, [] as FlowEdge[]]))
+  for (const e of graph.edges) {
+    if (!incoming.has(e.to) || !outgoing.has(e.from)) continue
+    incoming.get(e.to)!.push(e.from)
+    outgoing.get(e.from)!.push(e)
+  }
+  return { byId, incoming, outgoing }
 }
 
 export function graphTopology(graph: Graph) {
-  const incoming = new Map(graph.nodes.map(({ id }) => [id, [] as string[]]))
-  const outgoing = new Map(graph.nodes.map(({ id }) => [id, [] as string[]]))
-  for (const { from, to } of graph.edges) {
-    if (!incoming.has(to) || !outgoing.has(from)) continue
-    incoming.get(to)!.push(from)
-    outgoing.get(from)!.push(to)
-  }
-  const ordered = graph.nodes.filter(({ id }) => incoming.get(id)!.length === 0).map(({ id }) => id)
-  const remaining = new Map(Array.from(incoming, ([id, parents]) => [id, parents.length]))
+  const { byId, incoming, outgoing } = adjacency(graph)
+  const ordered = graph.nodes.filter(({ id }) => !incoming.get(id)!.length).map(({ id }) => id)
+  const remaining = new Map(Array.from(incoming, ([id, ps]) => [id, ps.length]))
   for (const id of ordered) {
-    for (const child of outgoing.get(id)!) {
-      const count = remaining.get(child)! - 1
-      remaining.set(child, count)
-      if (count === 0) ordered.push(child)
+    for (const { to } of outgoing.get(id)!) {
+      const c = remaining.get(to)! - 1
+      remaining.set(to, c)
+      if (!c) ordered.push(to)
     }
   }
-  return { ordered, incoming }
+  return { byId, ordered, incoming, outgoing }
 }
 
-export type ParallelScopes = {
-  bodyOf: Map<string, string>
-  collectorOf: Map<string, string>
-  collectorByParallel: Map<string, string>
-  connectionError?: string
-  error?: string
-}
-
-export function analyzeParallelScopes(graph: Graph): ParallelScopes {
-  const nodes = new Map(graph.nodes.map((node) => [node.id, node]))
-  const outgoing = new Map<string, FlowEdge[]>()
-  for (const edge of graph.edges) {
-    if (!nodes.has(edge.from) || !nodes.has(edge.to)) continue
-    const list = outgoing.get(edge.from)
-    if (list) list.push(edge)
-    else outgoing.set(edge.from, [edge])
-  }
+export function analyzeParallelScopes(graph: Graph, adj = adjacency(graph)) {
+  const { byId: nodes, outgoing } = adj
   const bodyOf = new Map<string, string>()
   const collectorOf = new Map<string, string>()
   const collectorByParallel = new Map<string, string>()
   let connectionError: string | undefined
-
-  for (const node of graph.nodes) {
-    if (node.type !== 'parallel') continue
+  const claim = (map: Map<string, string>, k: string, owner: string, msg: string) => {
+    const prev = map.get(k)
+    if (!prev || prev === owner) return false
+    connectionError ??= msg
+    return true
+  }
+  for (const item of graph.nodes) {
+    if (item.type !== 'parallel') continue
     const seen = new Set<string>()
-    const queue = (outgoing.get(node.id) ?? []).filter((edge) => edge.port === 'next').map((edge) => edge.to)
+    const queue = (outgoing.get(item.id) ?? []).filter((e) => e.port === 'next').map((e) => e.to)
     for (const id of queue) {
       if (seen.has(id)) continue
       seen.add(id)
-      const current = nodes.get(id)
-      if (!current) continue
-      if (current.type === 'parallel') {
-        connectionError ??= '并行遍历内不支持嵌套并行遍历'
-        continue
-      }
-      if (current.type === 'output') {
-        connectionError ??= '并行遍历内的结果需先经过汇总或计票，再连接到输出节点'
-        continue
-      }
-      if (current.type === 'vote' || current.type === 'collect') {
-        const existingParallel = collectorOf.get(id)
-        if (existingParallel && existingParallel !== node.id) {
-          connectionError ??= '汇总或计票节点只能承接一个并行遍历'
-          continue
+      const cur = nodes.get(id)
+      if (!cur) continue
+      if (cur.type === 'parallel') connectionError ??= '并行遍历内不支持嵌套并行遍历'
+      else if (cur.type === 'output') connectionError ??= '并行遍历内的结果需先经过汇总或计票，再连接到输出节点'
+      else if (cur.type === 'vote' || cur.type === 'collect') {
+        if (
+          !claim(collectorOf, id, item.id, '汇总或计票节点只能承接一个并行遍历') &&
+          !claim(collectorByParallel, item.id, id, '同一并行遍历只能连接一个汇总或计票节点')
+        ) {
+          collectorOf.set(id, item.id)
+          collectorByParallel.set(item.id, id)
         }
-        const existingCollector = collectorByParallel.get(node.id)
-        if (existingCollector && existingCollector !== id) {
-          connectionError ??= '同一并行遍历只能连接一个汇总或计票节点'
-          continue
-        }
-        collectorOf.set(id, node.id)
-        collectorByParallel.set(node.id, id)
-        continue
+      } else if (!claim(bodyOf, id, item.id, '并行遍历分支不能与另一个并行遍历汇合')) {
+        bodyOf.set(id, item.id)
+        for (const e of outgoing.get(id) ?? []) queue.push(e.to)
       }
-      const existingOwner = bodyOf.get(id)
-      if (existingOwner && existingOwner !== node.id) {
-        connectionError ??= '并行遍历分支不能与另一个并行遍历汇合'
-        continue
-      }
-      bodyOf.set(id, node.id)
-      for (const edge of outgoing.get(id) ?? []) queue.push(edge.to)
     }
   }
-
-  for (const edge of graph.edges) {
-    const targetOwner = bodyOf.get(edge.to) ?? collectorOf.get(edge.to)
-    if (!targetOwner) continue
-    const sourceInSameScope =
-      (edge.from === targetOwner && edge.port === 'next') || bodyOf.get(edge.from) === targetOwner
-    if (!sourceInSameScope) connectionError ??= '并行遍历内部节点不能直接接收外部连线'
+  for (const e of graph.edges) {
+    const owner = bodyOf.get(e.to) ?? collectorOf.get(e.to)
+    if (owner && (e.from !== owner || e.port !== 'next') && bodyOf.get(e.from) !== owner)
+      connectionError ??= '并行遍历内部节点不能直接接收外部连线'
   }
   let error = connectionError
-  for (const node of graph.nodes) {
-    if (node.type === 'collect' && !collectorOf.has(node.id)) {
-      error ??= '汇总结果节点需连接在并行遍历下游'
-    }
-  }
+  for (const item of graph.nodes)
+    if (item.type === 'collect' && !collectorOf.has(item.id)) error ??= '汇总结果节点需连接在并行遍历下游'
   return { bodyOf, collectorOf, collectorByParallel, connectionError, error }
 }
 
@@ -511,457 +320,296 @@ function commonParentIds(
   incoming: ReadonlyMap<string, string[]>,
   nodeId: string,
   collectorOf?: ReadonlyMap<string, string>
-): Set<string> {
+) {
   const parents = new Set<string>()
-  let current = nodeId
-  // 汇合处的上游路径来自不同入口，因此没有每次都执行的上游节点。
-  while (incoming.get(current)?.length === 1) {
-    const [parent] = incoming.get(current)!
-    if (parent === nodeId || parents.has(parent)) break
-    parents.add(parent)
-    // 汇聚节点之后的下游不能引用遍历体内部的逐项临时输出，直接跳回该并行遍历之前继续追溯外层上游。
-    const parallelId = collectorOf?.get(parent)
-    current = parallelId ?? parent
+  let cur = nodeId
+  while (incoming.get(cur)?.length === 1) {
+    const [p] = incoming.get(cur)!
+    if (p === nodeId || parents.has(p)) break
+    parents.add(p)
+    cur = collectorOf?.get(p) ?? p
   }
   return parents
 }
 
 export function parentsOf(graph: Graph, nodeId: string): FlowNode[] {
-  const { incoming } = graphTopology(graph)
-  const { collectorOf } = analyzeParallelScopes(graph)
-  const ids = commonParentIds(incoming, nodeId, collectorOf)
-  const nodes = new Map(graph.nodes.map((node) => [node.id, node]))
-  return [...ids].map((id) => nodes.get(id)!)
+  const { byId, incoming, outgoing } = graphTopology(graph)
+  const { collectorOf } = analyzeParallelScopes(graph, { byId, incoming, outgoing })
+  return [...commonParentIds(incoming, nodeId, collectorOf)].map((id) => byId.get(id)!)
 }
 
 export function upstreamOf(graph: Graph, nodeId: string): FlowNode[] {
-  const { incoming } = graphTopology(graph)
+  const { incoming } = adjacency(graph)
   const seen = new Set([nodeId])
   const pending = [nodeId]
   for (const id of pending) {
-    for (const parent of incoming.get(id) ?? []) {
-      if (seen.has(parent)) continue
-      seen.add(parent)
-      pending.push(parent)
+    for (const p of incoming.get(id) ?? []) {
+      if (!seen.has(p)) {
+        seen.add(p)
+        pending.push(p)
+      }
     }
   }
   return graph.nodes.filter(({ id }) => id !== nodeId && seen.has(id))
 }
 
-// zod 拒绝输入时把首个 issue 转成中文摘要,避免英文 dump 直接进入渲染层 toast。
 export function zodMessage(error: unknown): string {
   const issue = error instanceof z.ZodError ? error.issues[0] : undefined
   if (!issue) return '格式不正确'
-  // 路径以 nodes[2].seconds 形式拼接,数字段用方括号。
   const field = issue.path
-    .map((part) => (typeof part === 'number' ? `[${part}]` : '.' + String(part)))
+    .map((p) => (typeof p === 'number' ? `[${p}]` : `.${String(p)}`))
     .join('')
     .replace(/^\./, '')
-  const name = field ? field + ' ' : ''
-  if (issue.code === 'too_small') return `${name}不能小于 ${issue.minimum}`
-  if (issue.code === 'too_big') return `${name}不能大于 ${issue.maximum}`
-  if (issue.code === 'invalid_type') return name + '类型无效'
-  if (issue.code === 'invalid_format') return name + '格式无效'
-  if (issue.code === 'unrecognized_keys') return name + '包含不支持的字段'
-  return name + issue.message
+  const prefix = field ? `${field} ` : ''
+  const map: Record<string, string> = {
+    invalid_type: '类型无效',
+    invalid_format: '格式无效',
+    unrecognized_keys: '包含不支持的字段'
+  }
+  if (issue.code === 'too_small') return `${prefix}不能小于 ${issue.minimum}`
+  if (issue.code === 'too_big') return `${prefix}不能大于 ${issue.maximum}`
+  return prefix + (map[issue.code] ?? issue.message)
 }
 
-function checkConnections(graph: Graph): {
-  error?: string
-  topology?: ReturnType<typeof graphTopology>
-  scopes?: ParallelScopes
-} {
-  const nodes = new Map(graph.nodes.map((node) => [node.id, node]))
-  if (nodes.size !== graph.nodes.length) return { error: '节点标识重复' }
-  const inputs = graph.nodes.filter((node) => node.type === 'input')
-  if (inputs.length > 1 || (inputs.length && graph.nodes.some(isTrigger)))
-    return { error: '每条流程只允许一个输入入口，输入节点不能与触发器共用' }
-  if (graph.nodes.filter((node) => node.type === 'output').length > 1) return { error: '每条流程只允许一个输出节点' }
-  const edgeIds = new Set<string>()
-  for (const edge of graph.edges) {
-    const source = nodes.get(edge.from)
-    const target = nodes.get(edge.to)
-    if (edgeIds.has(edge.id) || !source || !target || isEntry(target) || source.type === 'output')
-      return { error: '连线端点无效' }
-    edgeIds.add(edge.id)
-    // 条件节点运行期只按「是/否」出口调度,没有失败出口,直接拦截死分支。
-    if (edge.port === 'error' && source.type === 'condition') return { error: '条件节点没有失败出口' }
-    const validPort =
-      edge.port === 'error'
-        ? !isEntry(source)
-        : source.type === 'condition'
-          ? edge.port !== 'next'
-          : edge.port === 'next'
-    if (!validPort) return { error: '连线出口无效' }
+const isJson = (raw: string) => {
+  try {
+    JSON.parse(raw)
+    return true
+  } catch {
+    return false
   }
-  const topology = graphTopology(graph)
-  const { ordered, incoming } = topology
-  if (ordered.length !== nodes.size) return { error: '流程不能包含环路' }
+}
+
+export function validateWorkflow(graph: Graph, connectionsOnly = false): string | undefined {
+  const { byId: nodes, ordered, incoming, outgoing } = graphTopology(graph)
+  if (nodes.size !== graph.nodes.length) return '节点标识重复'
+  const inputs = graph.nodes.filter((i) => i.type === 'input')
+  if (inputs.length > 1 || (inputs.length && graph.nodes.some(isTrigger)))
+    return '每条流程只允许一个输入入口，输入节点不能与触发器共用'
+  if (graph.nodes.filter((i) => i.type === 'output').length > 1) return '每条流程只允许一个输出节点'
+  const edgeIds = new Set<string>()
+  for (const e of graph.edges) {
+    const src = nodes.get(e.from)
+    const dst = nodes.get(e.to)
+    if (edgeIds.has(e.id) || !src || !dst || isEntry(dst) || src.type === 'output') return '连线端点无效'
+    edgeIds.add(e.id)
+    if (e.port === 'error' && src.type === 'condition') return '条件节点没有失败出口'
+    if (!(e.port === 'error' ? !isEntry(src) : src.type === 'condition' ? e.port !== 'next' : e.port === 'next'))
+      return '连线出口无效'
+  }
+  if (ordered.length !== nodes.size) return '流程不能包含环路'
   const roots = new Map<string, Set<string>>()
   for (const id of ordered) {
-    const parents = incoming.get(id)!
-    if (parents.length === 1) {
-      roots.set(id, roots.get(parents[0])!)
+    const ps = incoming.get(id)!
+    if (ps.length === 1) {
+      roots.set(id, roots.get(ps[0])!)
       continue
     }
-    const reachableFrom = new Set<string>()
-    if (!parents.length) reachableFrom.add(id)
-    for (const parent of parents) {
-      for (const root of roots.get(parent)!) {
-        if (reachableFrom.has(root)) return { error: '同一次运行中节点只能有一个入口' }
-        reachableFrom.add(root)
+    const reach = new Set<string>(ps.length ? [] : [id])
+    for (const p of ps) {
+      for (const r of roots.get(p)!) {
+        if (reach.has(r)) return '同一次运行中节点只能有一个入口'
+        reach.add(r)
       }
     }
-    roots.set(id, reachableFrom)
+    roots.set(id, reach)
   }
-  const scopes = analyzeParallelScopes(graph)
-  return { error: scopes.connectionError, topology, scopes }
-}
-
-export function validateConnections(graph: Graph): string | undefined {
-  return checkConnections(graph).error
-}
-
-export function validateWorkflow(graph: Graph): string | undefined {
-  const checked = checkConnections(graph)
-  if (checked.error) return checked.error
+  const scopes = analyzeParallelScopes(graph, { byId: nodes, incoming, outgoing })
+  if (connectionsOnly) return scopes.connectionError
+  if (scopes.connectionError) return scopes.connectionError
   if (!graph.nodes.length) return '请添加处理节点'
   const entries = executionEntries(graph)
-  const topology = checked.topology!
-  const roots = topology.ordered.filter((id) => !topology.incoming.get(id)!.length)
   const entryIds = new Set(entries.map(({ id }) => id))
-  if (!entries.length || roots.some((id) => !entryIds.has(id))) return '请将所有节点连接到有效入口'
-  const input = inputOf(graph)
-  if (input && new Set(input.fields.map((field) => field.key)).size !== input.fields.length)
+  if (!entries.length || ordered.filter((id) => !incoming.get(id)!.length).some((id) => !entryIds.has(id)))
+    return '请将所有节点连接到有效入口'
+  if (inputs[0] && new Set(inputs[0].fields.map((f) => f.key)).size !== inputs[0].fields.length)
     return '输入字段名称不能重复'
   const connected = new Set(graph.edges.map(({ from }) => from))
-  if (entries.some((entry) => isEntry(entry) && !connected.has(entry.id))) return '请为每个入口连接至少一个处理节点'
-  const scopes = checked.scopes!
+  if (entries.some((e) => isEntry(e) && !connected.has(e.id))) return '请为每个入口连接至少一个处理节点'
   if (scopes.error) return scopes.error
-  for (const node of graph.nodes) {
-    const parents = commonParentIds(topology.incoming, node.id, scopes.collectorOf)
-    const validRef = (field: string) => fieldSyntax.test(field) && parents.has(field.split('.')[0])
-    const error = validateNodeConfig(node, validRef, scopes.collectorOf.has(node.id))
-    if (error) return error
-  }
-
-  function validateNodeConfig(
-    node: FlowNode,
-    validRef: (field: string) => boolean,
-    inParallelCollector: boolean
-  ): string | undefined {
-    if (node.type === 'call' && !node.workflowId) return '请选择子工作流'
-    const expressions =
-      node.type === 'call'
-        ? Object.values(node.args)
-        : node.type === 'output'
-          ? Object.values(node.fields)
-          : node.type === 'parallel'
-            ? [node.items]
-            : node.type === 'vote'
-              ? [inParallelCollector ? (node.value ?? '') : node.items]
-              : node.type === 'collect' || node.type === 'extract' || node.type === 'valueChange'
-                ? [node.value]
+  for (const item of graph.nodes) {
+    const parents = commonParentIds(incoming, item.id, scopes.collectorOf)
+    const validRef = (f: string) => fieldSyntax.test(f) && parents.has(f.split('.')[0])
+    const badRef = (...vs: string[]) => vs.flatMap(fieldRefs).some((f) => !validRef(f))
+    const validPath = (raw: string) => isAbsoluteFilePath(raw) || Boolean(exactFieldRef(raw))
+    const exprs =
+      item.type === 'call'
+        ? Object.values(item.args)
+        : item.type === 'output'
+          ? Object.values(item.fields)
+          : item.type === 'parallel'
+            ? [item.items]
+            : item.type === 'vote'
+              ? [scopes.collectorOf.has(item.id) ? (item.value ?? '') : item.items]
+              : item.type === 'collect' || item.type === 'extract' || item.type === 'valueChange'
+                ? [item.value]
                 : []
-    for (const expression of expressions) {
-      if (fieldRefs(expression).some((field) => !validRef(field))) return '只能引用当前路径的上游字段'
-      try {
-        if (!exactFieldRef(expression)) JSON.parse(expression)
-      } catch {
-        return '请输入 JSON 值或选择上游字段'
-      }
+    for (const expr of exprs) {
+      if (badRef(expr)) return '只能引用当前路径的上游字段'
+      if (!exactFieldRef(expr) && !isJson(expr)) return '请输入 JSON 值或选择上游字段'
     }
-    if (node.type === 'extract') {
-      if ([node.mode, node.selector].flatMap(fieldRefs).some((field) => !validRef(field)))
-        return '提取配置只能引用当前路径的上游字段'
-      if (node.mode !== 'text' && node.mode !== 'json' && !exactFieldRef(node.mode))
+    if (item.type === 'extract') {
+      if (badRef(item.mode, item.selector)) return '提取配置只能引用当前路径的上游字段'
+      if (item.mode !== 'text' && item.mode !== 'json' && !exactFieldRef(item.mode))
         return '提取模式需选择文本、JSON 或上游字段'
-      if (node.mode === 'json' && !fieldRefs(node.selector).length && !node.selector.trim().startsWith('$'))
+      if (item.mode === 'json' && !fieldRefs(item.selector).length && !item.selector.trim().startsWith('$'))
         return 'JSONPath 必须以 $ 开头'
     }
-    if (node.type === 'interval' && node.clock?.days && new Set(node.clock.days).size !== node.clock.days.length)
+    if (item.type === 'interval' && item.clock?.days && new Set(item.clock.days).size !== item.clock.days.length)
       return '星期不能重复'
-    if (node.type === 'fileWatch' && (!isAbsoluteFilePath(node.path) || !node.events.length))
+    if (item.type === 'fileWatch' && (!isAbsoluteFilePath(item.path) || !item.events.length))
       return '请选择绝对路径和文件事件'
-    if (node.type === 'system' && !node.events.length) return '请选择本机事件'
-    if (node.type === 'condition') {
-      const rules = node.group?.rules ?? [node]
-      if (!rules.length || rules.some((rule) => !validRef(rule.field))) return '条件节点需要引用上游字段'
+    if (item.type === 'system' && !item.events.length) return '请选择本机事件'
+    if (item.type === 'condition') {
+      const rules = item.group?.rules ?? [item]
+      if (!rules.length || rules.some((r) => !validRef(r.field))) return '条件节点需要引用上游字段'
     }
-    if (node.type === 'data') {
-      const values = node.mapping?.map((field) => field.value) ?? [node.value]
-      if (values.flatMap(fieldRefs).some((field) => !validRef(field))) return '设置数据只能引用上游字段'
-      if (node.mapping) {
-        const keys = node.mapping.map((field) => field.key.trim())
-        // 字段引用按点号分路径(readField),含点号的映射键在下游不可达,直接拦截。
-        if (keys.some((key) => !key || key.includes('.')) || new Set(keys).size !== keys.length)
+    if (item.type === 'data') {
+      if (badRef(...(item.mapping?.map((f) => f.value) ?? [item.value]))) return '设置数据只能引用上游字段'
+      if (item.mapping) {
+        const mapped = item.mapping.map((f) => f.key.trim())
+        if (mapped.some((k) => !k || k.includes('.')) || new Set(mapped).size !== mapped.length)
           return '映射字段名称不能为空、重复或包含点号'
-      } else {
-        try {
-          JSON.parse(node.value)
-        } catch {
-          return '设置数据需要有效的 JSON'
-        }
-      }
+      } else if (!isJson(item.value)) return '设置数据需要有效的 JSON'
     }
-    if (node.type === 'fileRead' || node.type === 'fileWrite') {
-      if (!isAbsoluteFilePath(node.path) && !exactFieldRef(node.path.trim()))
-        return '文件节点需要绝对路径或上游路径引用'
-      const values = node.type === 'fileWrite' ? [node.path, node.content] : [node.path]
-      if (values.flatMap(fieldRefs).some((field) => !validRef(field))) return '文件节点只能引用上游字段'
-      if (node.type === 'fileWrite' && node.format === 'json') {
-        try {
-          JSON.parse(node.content)
-        } catch {
-          return '写入文件需要有效的 JSON'
-        }
-      }
+    if (item.type === 'fileRead' || item.type === 'fileWrite') {
+      if (!validPath(item.path.trim())) return '文件节点需要绝对路径或上游路径引用'
+      if (badRef(item.path, ...(item.type === 'fileWrite' ? [item.content] : []))) return '文件节点只能引用上游字段'
+      if (item.type === 'fileWrite' && item.format === 'json' && !isJson(item.content)) return '写入文件需要有效的 JSON'
     }
-    if (node.type === 'fileCopy') {
-      const paths = [node.source.trim(), node.destination.trim()]
-      if (paths.some((path) => !isAbsoluteFilePath(path) && !exactFieldRef(path)))
-        return '复制节点需要绝对路径或上游路径引用'
-      if (paths.flatMap(fieldRefs).some((field) => !validRef(field))) return '复制节点只能引用上游字段'
+    if (item.type === 'fileCopy') {
+      const paths = [item.source.trim(), item.destination.trim()]
+      if (paths.some((p) => !validPath(p))) return '复制节点需要绝对路径或上游路径引用'
+      if (badRef(...paths)) return '复制节点只能引用上游字段'
     }
-    if (node.type === 'llm') {
-      if (!node.prompt.trim()) return '请输入用户提示'
-      if ([node.system, node.prompt].flatMap(fieldRefs).some((field) => !validRef(field)))
-        return '大模型节点只能引用上游字段'
+    if (item.type === 'llm') {
+      if (!item.prompt.trim()) return '请输入用户提示'
+      if (badRef(item.system, item.prompt)) return '大模型节点只能引用上游字段'
     }
-    if (node.type === 'notification') {
-      if (!node.title.trim()) return '请输入通知标题'
-      if ([node.title, node.body].flatMap(fieldRefs).some((field) => !validRef(field)))
-        return 'Windows 通知只能引用上游字段'
+    if (item.type === 'notification') {
+      if (!item.title.trim()) return '请输入通知标题'
+      if (badRef(item.title, item.body)) return 'Windows 通知只能引用上游字段'
     }
-    if (node.type === 'http') {
-      const placeholders = [node.url, node.body, ...node.headers.map((header) => header.value)]
-      if (placeholders.flatMap(fieldRefs).some((field) => !validRef(field))) return 'HTTP 节点只能引用上游字段'
+    if (item.type === 'http' || item.type === 'httpPoll') {
+      if (item.type === 'http' && badRef(item.url, item.body, ...item.headers.map((h) => h.value)))
+        return 'HTTP 节点只能引用上游字段'
       try {
-        if (!exactFieldRef(node.url)) parseHttpUrl(node.url.replace(templateField, 'placeholder'))
-        new Headers(node.headers.map(({ name, value }): [string, string] => [name, value]))
-        if (node.body && node.method !== 'GET' && node.method !== 'HEAD') JSON.parse(node.body)
+        if (item.type === 'httpPoll' || !exactFieldRef(item.url))
+          parseHttpUrl(item.type === 'http' ? item.url.replace(templateField, 'placeholder') : item.url)
+        new Headers(item.headers.map((h): [string, string] => [h.name, h.value]))
+        if (item.type === 'http' && item.body && item.method !== 'GET' && item.method !== 'HEAD') JSON.parse(item.body)
       } catch {
-        return '请检查 HTTP 请求的地址、请求头和 JSON 请求体'
+        return item.type === 'http' ? '请检查 HTTP 请求的地址、请求头和 JSON 请求体' : '请检查 HTTP 轮询地址和请求头'
       }
-    }
-    if (node.type === 'httpPoll') {
-      try {
-        parseHttpUrl(node.url)
-        new Headers(node.headers.map(({ name, value }): [string, string] => [name, value]))
-      } catch {
-        return '请检查 HTTP 轮询地址和请求头'
-      }
-      if (node.jsonPath.trim() && !node.jsonPath.trim().startsWith('$')) return 'JSONPath 必须以 $ 开头'
+      if (item.type === 'httpPoll' && item.jsonPath.trim() && !item.jsonPath.trim().startsWith('$'))
+        return 'JSONPath 必须以 $ 开头'
     }
   }
 }
 
-export function inferArrayItemKeys(graph: Graph, nodeId: string, expression: string): string[] {
-  const reference = exactFieldRef(expression)
+export const validateConnections = (graph: Graph): string | undefined => validateWorkflow(graph, true)
+
+const safeObjectKeys = (v: unknown): string[] =>
+  v && typeof v === 'object' && !Array.isArray(v) ? Object.keys(v).filter((k) => /^[\w-]+$/.test(k)) : []
+
+export function inferArrayItemKeys(graph: Graph, nodeId: string, expr: string): string[] {
+  const ref = exactFieldRef(expr)
   const parents = parentsOf(graph, nodeId)
-  if (parents.some((item) => item.type === 'fileWatch' && reference === `${item.id}.changes`))
-    return keys(fileChangeFields)
-  const source = parents.find((item) => reference === `${item.id}.value`)
-  const literal = source?.type === 'data' && !source.mapping ? source.value : expression
+  if (parents.some((i) => i.type === 'fileWatch' && ref === `${i.id}.changes`)) return keys(fileChangeFields)
+  const source = parents.find((i) => ref === `${i.id}.value`)
   try {
-    const values: unknown = JSON.parse(literal)
-    const example =
-      Array.isArray(values) && values.find((value) => value && typeof value === 'object' && !Array.isArray(value))
-    if (example) return Object.keys(example).filter((key) => /^[\w-]+$/.test(key))
+    const values: unknown = JSON.parse(source?.type === 'data' && !source.mapping ? source.value : expr)
+    return safeObjectKeys(
+      Array.isArray(values) ? values.find((v) => v && typeof v === 'object' && !Array.isArray(v)) : undefined
+    )
   } catch {
-    // 运行时生成的数组不阻塞静态字段推导。
+    return []
   }
-  return []
 }
 
-export function outputFields(
-  node: FlowNode,
-  lookup?: (id: string) => Graph | undefined,
-  graph?: Graph
-): { key: string; label: string }[] {
-  switch (node.type) {
-    case 'input':
-      return node.fields.map(({ key }) => ({ key, label: key }))
-    case 'call': {
-      const target = lookup?.(node.workflowId)
-      return Object.keys((target && outputOf(target)?.fields) ?? {}).map((key) => ({ key, label: key }))
-    }
-    case 'parallel': {
-      const base = [
-        { key: 'item', label: '当前项' },
-        { key: 'index', label: '序号' }
-      ]
-      const keys = graph ? inferArrayItemKeys(graph, node.id, node.items) : []
-      return [...base, ...keys.map((key) => ({ key: `item.${key}`, label: `当前项 · ${key}` }))]
-    }
-    case 'extract':
-      return [{ key: 'value', label: '提取值' }]
-    case 'vote':
-      return [
-        { key: 'winner', label: '最高票值' },
-        { key: 'winnerVotes', label: '最高票数' },
-        { key: 'votes', label: '票数统计' },
-        { key: 'results', label: '各项结果' }
-      ]
-    case 'collect':
-      return [
-        { key: 'values', label: '成功结果列表' },
-        { key: 'results', label: '全部结果明细' }
-      ]
-    case 'valueChange':
-      return [
-        { key: 'value', label: '新值' },
-        { key: 'previous', label: '旧值' },
-        { key: 'changed', label: '是否变化' }
-      ]
-    case 'output':
-      return []
-    case 'condition':
-      return [{ key: 'matched', label: '条件是否满足' }]
-    case 'http':
-      return [
-        { key: 'status', label: 'HTTP 状态码' },
-        { key: 'body', label: '响应内容' },
-        { key: 'headers', label: '响应头' }
-      ]
-    case 'httpPoll':
-      return [
-        { key: 'changed', label: '是否变化' },
-        { key: 'previous', label: '旧值' },
-        { key: 'value', label: '新值' },
-        { key: 'status', label: 'HTTP 状态码' },
-        { key: 'triggeredAt', label: '检测时间' }
-      ]
-    case 'fileWatch':
-      return [
-        { key: 'watchPath', label: '监听路径' },
-        { key: 'detectedAt', label: '检测时间' },
-        { key: 'changes', label: '变化列表' }
-      ]
-    case 'system':
-      return [
-        { key: 'event', label: '系统事件' },
-        { key: 'state', label: '状态' },
-        { key: 'appId', label: '应用标识' },
-        { key: 'triggeredAt', label: '触发时间' }
-      ]
-    case 'fileRead':
-      return [
-        { key: 'path', label: '文件路径' },
-        { key: 'content', label: '文件内容' }
-      ]
-    case 'fileWrite':
-      return [
-        { key: 'path', label: '文件路径' },
-        { key: 'bytes', label: '写入字节数' }
-      ]
-    case 'fileCopy':
-      return [
-        { key: 'source', label: '源路径' },
-        { key: 'destination', label: '目标路径' },
-        { key: 'isDirectory', label: '是否目录' }
-      ]
-    case 'llm':
-      return [{ key: 'value', label: '模型输出' }]
-    case 'delay':
-      return [{ key: 'seconds', label: '等待秒数' }]
-    case 'data': {
-      const fields = [{ key: 'value', label: '数据值' }]
-      if (node.mapping) {
-        const seen = new Set<string>()
-        for (const item of node.mapping) {
-          const key = item.key.trim()
-          if (key && /^[\w-]+$/.test(key) && !seen.has(key)) {
-            seen.add(key)
-            fields.push({ key: `value.${key}`, label: `数据值 · ${key}` })
-          }
-        }
-        return fields
-      }
+export function outputFields(item: FlowNode, lookup?: (id: string) => Graph | undefined, graph?: Graph) {
+  if (item.type === 'input') return item.fields.map(({ key }) => ({ key, label: key }))
+  if (item.type === 'call')
+    return Object.keys((lookup?.(item.workflowId) && outputOf(lookup(item.workflowId)!)?.fields) ?? {}).map((key) => ({
+      key,
+      label: key
+    }))
+  if (item.type === 'parallel')
+    return [
+      { key: 'item', label: '当前项' },
+      { key: 'index', label: '序号' },
+      ...(graph ? inferArrayItemKeys(graph, item.id, item.items) : []).map((k) => ({
+        key: `item.${k}`,
+        label: `当前项 · ${k}`
+      }))
+    ]
+  if (item.type === 'data') {
+    const seen = new Set<string>()
+    let rawKeys: string[] = []
+    if (item.mapping) rawKeys = item.mapping.map((f) => f.key.trim()).filter((k) => /^[\w-]+$/.test(k))
+    else
       try {
-        const parsed: unknown = JSON.parse(node.value)
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          for (const key of Object.keys(parsed).filter((item) => /^[\w-]+$/.test(item))) {
-            fields.push({ key: `value.${key}`, label: `数据值 · ${key}` })
-          }
-        }
+        rawKeys = safeObjectKeys(JSON.parse(item.value))
       } catch {
-        // 未完成编辑的 JSON 不影响默认字段展示。
+        /* 保持空提示 */
       }
-      return fields
-    }
-    case 'notification':
-      return [{ key: 'sent', label: '通知是否已发送' }]
-    default:
-      return [{ key: 'triggeredAt', label: '触发时间' }]
+    return [
+      { key: 'value', label: '数据值' },
+      ...rawKeys.filter((k) => !seen.has(k) && seen.add(k)).map((k) => ({ key: `value.${k}`, label: `数据值 · ${k}` }))
+    ]
   }
+  return Object.entries(specs[item.type][2] ?? {}).map(([key, label]) => ({ key, label }))
 }
 
-export function readField(outputs: Record<string, unknown>, path: string): unknown {
+export function readField(outputs: Record<string, unknown>, targetPath: string): unknown {
   let result: unknown = outputs
-  for (const part of path.split('.')) {
+  for (const part of targetPath.split('.')) {
     if (result === null || typeof result !== 'object' || !Object.hasOwn(result, part)) return undefined
     result = (result as Record<string, unknown>)[part]
   }
   return result
 }
 
-function requiredField(outputs: Record<string, unknown>, path: string): unknown {
-  const value = readField(outputs, path)
-  if (value === undefined) throw new Error('上游字段不存在：' + path)
-  return value
+const requiredField = (outputs: Record<string, unknown>, p: string) => {
+  const v = readField(outputs, p)
+  if (v === undefined) throw new Error(`上游字段不存在：${p}`)
+  return v
 }
-
-export function renderTemplate(template: string, outputs: Record<string, unknown>): string {
-  return replaceFieldRefs(template, (path) => {
-    const value = requiredField(outputs, path)
-    return typeof value === 'string' ? value : JSON.stringify(value)
+export const renderTemplate = (t: string, outputs: Record<string, unknown>) =>
+  replaceFieldRefs(t, (ref) => {
+    const v = requiredField(outputs, ref)
+    return typeof v === 'string' ? v : JSON.stringify(v)
   })
-}
-
 export function renderJson(value: unknown, outputs: Record<string, unknown>): unknown {
   if (typeof value === 'string') {
-    const field = exactFieldRef(value)
-    return field ? requiredField(outputs, field) : renderTemplate(value, outputs)
+    const f = exactFieldRef(value)
+    return f ? requiredField(outputs, f) : renderTemplate(value, outputs)
   }
-  if (Array.isArray(value)) return value.map((item) => renderJson(item, outputs))
-  if (value && typeof value === 'object') {
-    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, renderJson(item, outputs)]))
-  }
+  if (Array.isArray(value)) return value.map((i) => renderJson(i, outputs))
+  if (value && typeof value === 'object')
+    return Object.fromEntries(Object.entries(value).map(([k, i]) => [k, renderJson(i, outputs)]))
   return value
 }
+export const renderExpression = (expr: string, outputs: Record<string, unknown>) =>
+  renderJson(exactFieldRef(expr) ? expr : JSON.parse(expr), outputs)
 
-export function renderExpression(expression: string, outputs: Record<string, unknown>): unknown {
-  return renderJson(exactFieldRef(expression) ? expression : JSON.parse(expression), outputs)
-}
-
-export function evaluate(node: Rule, value: unknown): boolean {
-  if (node.operator === 'exists') return value !== undefined && value !== null
-  let expected: unknown = node.value
+export function evaluate(item: Rule, value: unknown): boolean {
+  if (item.operator === 'exists') return value !== undefined && value !== null
+  let expected: unknown = item.value
   try {
-    expected = JSON.parse(node.value)
+    expected = JSON.parse(item.value)
   } catch {
     /* 未加引号的文本按字符串比较 */
   }
-  if (node.operator === 'eq') return value === expected
-  if (node.operator === 'ne') return value !== expected
-  if (node.operator === 'contains' || node.operator === 'startsWith' || node.operator === 'endsWith') {
+  if (item.operator === 'eq') return value === expected
+  if (item.operator === 'ne') return value !== expected
+  if (item.operator === 'contains' || item.operator === 'startsWith' || item.operator === 'endsWith')
     return (
       typeof value === 'string' &&
-      value[node.operator === 'contains' ? 'includes' : node.operator](
-        typeof expected === 'string' ? expected : node.value
+      value[item.operator === 'contains' ? 'includes' : item.operator](
+        typeof expected === 'string' ? expected : item.value
       )
     )
-  }
   if (typeof value !== 'number' || typeof expected !== 'number') return false
-  switch (node.operator) {
-    case 'gt':
-      return value > expected
-    case 'gte':
-      return value >= expected
-    case 'lt':
-      return value < expected
-    case 'lte':
-      return value <= expected
-  }
+  return { gt: value > expected, gte: value >= expected, lt: value < expected, lte: value <= expected }[item.operator]
 }

@@ -2,134 +2,100 @@
 import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import type { Run, RunSource } from '../../../shared/ipc'
-import { dateTime, formatDuration, runLabels, sourceLabels, useDesktop } from '../model'
+import { btnSmGhost, btnSmOut, dateTime, formatDuration, runLabels, sourceLabels, useDesktop } from '../model'
 
 type StatusFilter = 'all' | 'success' | 'failed' | 'running' | 'aborted'
-type SourceFilter = 'all' | RunSource
-
 const route = useRoute()
 const router = useRouter()
 const store = useDesktop()
-
 const search = ref('')
 const statusFilter = ref<StatusFilter>('all')
-const sourceFilter = ref<SourceFilter>('all')
-const flowFilter = ref<string>(typeof route.query.flow === 'string' && route.query.flow ? route.query.flow : 'all')
+const sourceFilter = ref<'all' | RunSource>('all')
+const flowFilter = ref(typeof route.query.flow === 'string' && route.query.flow ? route.query.flow : 'all')
 const page = ref(1)
 const pageSize = ref(10)
-
-const pageSizeOptions = [
-  { label: '10 条/页', value: 10 },
-  { label: '20 条/页', value: 20 },
-  { label: '50 条/页', value: 50 }
-]
-
+const pageSizeOptions = [10, 20, 50].map((v) => ({ label: `${v} 条/页`, value: v }))
 const sourceSelectItems = [
   { label: '全部来源', value: 'all' },
-  { label: '自动触发', value: 'automatic' },
-  { label: '手动运行', value: 'manual' },
-  { label: '草稿试跑', value: 'preview' }
+  ...Object.entries(sourceLabels).map(([value, label]) => ({ value, label }))
 ]
 
 watch(
   () => route.query.flow,
-  (value) => {
-    flowFilter.value = typeof value === 'string' && value ? value : 'all'
-  }
+  (v) => (flowFilter.value = typeof v === 'string' && v ? v : 'all')
 )
-
-function setFlowFilter(next: string): void {
+function setFlowFilter(next: string) {
   flowFilter.value = next
   if (next === 'all') {
     if (route.query.flow) void router.replace({ name: 'runs' })
-  } else if (route.query.flow !== next) {
-    void router.replace({ name: 'runs', query: { flow: next } })
-  }
+  } else if (route.query.flow !== next) void router.replace({ name: 'runs', query: { flow: next } })
 }
 
 const allRuns = computed(() => store.data?.runs ?? [])
-
 const flowCategories = computed(() => {
-  const counts = new Map<string, { id: string; name: string; count: number }>()
-  for (const wf of store.data?.workflows ?? []) {
-    counts.set(wf.id, { id: wf.id, name: wf.name, count: 0 })
-  }
+  const counts = new Map((store.data?.workflows ?? []).map((wf) => [wf.id, { id: wf.id, name: wf.name, count: 0 }]))
   for (const run of allRuns.value) {
     const existing = counts.get(run.workflowId)
-    if (existing) {
-      existing.count++
-    } else {
-      counts.set(run.workflowId, { id: run.workflowId, name: run.name, count: 1 })
-    }
+    if (existing) existing.count++
+    else counts.set(run.workflowId, { id: run.workflowId, name: run.name, count: 1 })
   }
-  return Array.from(counts.values()).filter((item) => item.count > 0 || item.id === flowFilter.value)
+  return Array.from(counts.values()).filter((i) => i.count > 0 || i.id === flowFilter.value)
 })
-
 const flowSelectItems = computed(() => [
   { label: `全部流程 (${allRuns.value.length})`, value: 'all' },
-  ...flowCategories.value.map((item) => ({ label: `${item.name} (${item.count})`, value: item.id }))
+  ...flowCategories.value.map((i) => ({ label: `${i.name} (${i.count})`, value: i.id }))
 ])
-
-const activeFlow = computed(() => flowCategories.value.find((item) => item.id === flowFilter.value))
+const activeFlow = computed(() => flowCategories.value.find((i) => i.id === flowFilter.value))
 
 const runsByFlowAndSearch = computed(() => {
   const q = search.value.trim().toLowerCase()
-  return allRuns.value.filter((run) => {
-    if (flowFilter.value !== 'all' && run.workflowId !== flowFilter.value) return false
-    if (sourceFilter.value !== 'all' && run.source !== sourceFilter.value) return false
-    if (!q) return true
-    if (run.name.toLowerCase().includes(q) || run.id.toLowerCase().includes(q)) return true
-    return run.steps.some(
-      (step) =>
-        step.type.toLowerCase().includes(q) ||
-        step.nodeId.toLowerCase().includes(q) ||
-        (step.error && step.error.toLowerCase().includes(q))
-    )
-  })
+  return allRuns.value.filter(
+    (run) =>
+      (flowFilter.value === 'all' || run.workflowId === flowFilter.value) &&
+      (sourceFilter.value === 'all' || run.source === sourceFilter.value) &&
+      (!q ||
+        run.name.toLowerCase().includes(q) ||
+        run.id.toLowerCase().includes(q) ||
+        run.steps.some(
+          (s) =>
+            s.type.toLowerCase().includes(q) || s.nodeId.toLowerCase().includes(q) || s.error?.toLowerCase().includes(q)
+        ))
+  )
 })
 
-function matchesStatus(run: Run, filter: StatusFilter): boolean {
-  if (filter === 'all') return true
-  if (filter === 'aborted') return run.status === 'interrupted' || run.status === 'cancelled'
-  return run.status === filter
-}
-
-const statusCounts = computed(() => {
-  const list = runsByFlowAndSearch.value
-  return {
-    all: list.length,
-    success: list.filter((r) => r.status === 'success').length,
-    failed: list.filter((r) => r.status === 'failed').length,
-    running: list.filter((r) => r.status === 'running').length,
-    aborted: list.filter((r) => r.status === 'interrupted' || r.status === 'cancelled').length
-  }
+const matchesStatus = (run: Run, f: StatusFilter) =>
+  f === 'all' ? true : f === 'aborted' ? run.status === 'interrupted' || run.status === 'cancelled' : run.status === f
+const activeTabCls = 'bg-[var(--surface)] text-[var(--ui-text-highlighted)] border-[var(--accent)] font-semibold'
+const statusTabs = computed(() => {
+  const counts = { all: runsByFlowAndSearch.value.length, success: 0, failed: 0, running: 0, aborted: 0 }
+  for (const r of runsByFlowAndSearch.value)
+    counts[r.status === 'interrupted' || r.status === 'cancelled' ? 'aborted' : r.status]++
+  return [
+    { id: 'all' as const, label: '全部', count: counts.all, cls: activeTabCls },
+    {
+      id: 'success' as const,
+      label: '成功',
+      count: counts.success,
+      cls: 'text-[var(--success)] border-[var(--success-border)] bg-[var(--success-bg)] font-semibold'
+    },
+    {
+      id: 'failed' as const,
+      label: '失败',
+      count: counts.failed,
+      cls: 'text-[var(--danger)] border-[var(--danger-border)] bg-[var(--danger-bg)] font-semibold'
+    },
+    { id: 'running' as const, label: '执行中', count: counts.running, cls: activeTabCls },
+    { id: 'aborted' as const, label: '已中断', count: counts.aborted, cls: activeTabCls }
+  ]
 })
-
-const statusTabs = computed<{ id: StatusFilter; label: string; count: number; tone?: string }[]>(() => [
-  { id: 'all', label: '全部', count: statusCounts.value.all },
-  { id: 'success', label: '成功', count: statusCounts.value.success, tone: 'success' },
-  { id: 'failed', label: '失败', count: statusCounts.value.failed, tone: 'danger' },
-  { id: 'running', label: '执行中', count: statusCounts.value.running },
-  { id: 'aborted', label: '已中断', count: statusCounts.value.aborted }
-])
 
 const filteredRuns = computed(() => runsByFlowAndSearch.value.filter((run) => matchesStatus(run, statusFilter.value)))
-
 const totalPages = computed(() => Math.max(1, Math.ceil(filteredRuns.value.length / pageSize.value)))
-
-watch([search, statusFilter, sourceFilter, flowFilter, pageSize], () => {
-  page.value = 1
-})
-
-watch(totalPages, (max) => {
-  if (page.value > max) page.value = max
-})
-
-const pagedRuns = computed(() => {
-  const start = (page.value - 1) * pageSize.value
-  return filteredRuns.value.slice(start, start + pageSize.value)
-})
-
+watch([search, statusFilter, sourceFilter, flowFilter, pageSize], () => (page.value = 1))
+watch(totalPages, (max) => (page.value > max ? (page.value = max) : undefined))
+const pagedRuns = computed(() =>
+  filteredRuns.value.slice((page.value - 1) * pageSize.value, page.value * pageSize.value)
+)
 const hasActiveFilters = computed(
   () =>
     Boolean(search.value.trim()) ||
@@ -137,8 +103,7 @@ const hasActiveFilters = computed(
     sourceFilter.value !== 'all' ||
     flowFilter.value !== 'all'
 )
-
-function resetFilters(): void {
+function resetFilters() {
   search.value = ''
   statusFilter.value = 'all'
   sourceFilter.value = 'all'
@@ -146,158 +111,146 @@ function resetFilters(): void {
   page.value = 1
 }
 
-function runDuration(run: Run): string {
-  return formatDuration(run.startedAt, run.finishedAt, run.status === 'running' ? '进行中' : '—')
-}
-
-function failedStepError(run: Run): string | undefined {
-  return run.steps.find((step) => step.error)?.error
-}
-
-function statusClass(status: Run['status']): Record<string, boolean> {
-  return {
-    online: status === 'success',
-    danger: status === 'failed',
-    running: status === 'running'
-  }
-}
-
 const timelineGroups = computed(() => {
   const now = new Date()
-  const todayKey = now.toDateString()
-  const yesterday = new Date(now)
-  yesterday.setDate(now.getDate() - 1)
-  const yesterdayKey = yesterday.toDateString()
-
-  const groups: { key: string; label: string; items: Run[] }[] = []
+  const today = now.toDateString()
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1).toDateString()
   const map = new Map<string, { key: string; label: string; items: Run[] }>()
-
   for (const run of pagedRuns.value) {
     const date = new Date(run.startedAt)
-    const dayKey = date.toDateString()
+    const key = date.toDateString()
     const label =
-      dayKey === todayKey
+      key === today
         ? '今天'
-        : dayKey === yesterdayKey
+        : key === yesterday
           ? '昨天'
           : date.toLocaleDateString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' })
-    let group = map.get(dayKey)
-    if (!group) {
-      group = { key: dayKey, label, items: [] }
-      map.set(dayKey, group)
-      groups.push(group)
-    }
+    let group = map.get(key)
+    if (!group) map.set(key, (group = { key, label, items: [] }))
     group.items.push(run)
   }
-  return groups
+  return [...map.values()]
 })
-
-function timeOnly(value: string): string {
-  return new Date(value).toLocaleTimeString('zh-CN', { hour12: false })
-}
 </script>
 
 <template>
-  <div class="runs-scroll">
-    <main class="page runs-page">
-      <div class="page-heading">
+  <div class="h-full overflow-y-auto [scrollbar-gutter:stable]">
+    <main class="page flex flex-col gap-4">
+      <div class="row-between flex-wrap gap-4 mb-0.5">
         <div>
           <h1>运行记录</h1>
-          <p class="muted">
-            <template v-if="activeFlow">{{ activeFlow.name }} · </template>
-            共 {{ filteredRuns.length }} 条<template v-if="filteredRuns.length !== allRuns.length"
+          <p class="dim mt-1.5">
+            <template v-if="activeFlow">{{ activeFlow.name }} · </template>共 {{ filteredRuns.length }} 条<template
+              v-if="filteredRuns.length !== allRuns.length"
               >（总计 {{ allRuns.length }} 条）</template
             >
           </p>
         </div>
-        <UButton v-if="route.query.flow" to="/runs" color="neutral" variant="outline" size="sm">查看全部</UButton>
+        <UButton v-if="route.query.flow" to="/runs" v-bind="btnSmOut">查看全部</UButton>
       </div>
 
-      <section class="surface runs-toolbar">
-        <div class="runs-toolbar-row">
+      <section class="surface px-3.5 py-3 flex flex-col gap-2.5">
+        <div class="row flex-wrap">
           <UInput
             v-model="search"
             size="sm"
             icon="i-lucide-search"
             placeholder="搜索流程名、ID、节点或报错..."
-            class="runs-search"
+            class="w-[260px] flex-[1_1_200px] max-w-[360px]"
           />
           <USelect
             :model-value="flowFilter"
             :items="flowSelectItems"
             size="sm"
-            class="runs-select-flow"
+            class="w-[190px]"
             @update:model-value="setFlowFilter(String($event))"
           />
-          <USelect v-model="sourceFilter" :items="sourceSelectItems" size="sm" class="runs-select-source" />
+          <USelect v-model="sourceFilter" :items="sourceSelectItems" size="sm" class="w-[120px]" />
           <UButton
-            size="sm"
-            color="neutral"
-            variant="ghost"
+            v-bind="btnSmGhost"
             icon="i-lucide-rotate-ccw"
             :disabled="!hasActiveFilters"
-            class="runs-reset-btn"
+            class="ml-auto"
             @click="resetFilters"
+            >重置</UButton
           >
-            重置
-          </UButton>
         </div>
-        <div class="status-pills">
+        <div class="flex items-center gap-1.5 flex-wrap">
           <button
             v-for="tab in statusTabs"
             :key="tab.id"
             type="button"
-            class="pill-btn"
-            :class="{ active: statusFilter === tab.id, [tab.tone ?? '']: Boolean(tab.tone) }"
+            class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs border transition-colors"
+            :class="
+              statusFilter === tab.id
+                ? tab.cls
+                : 'dim bg-[var(--ui-bg-muted)] border-[var(--line)] hover:text-[var(--ui-text-highlighted)] hover:border-[var(--ui-border-accented)]'
+            "
             @click="statusFilter = tab.id"
           >
-            <span>{{ tab.label }}</span>
-            <span class="pill-count">{{ tab.count }}</span>
+            <span>{{ tab.label }}</span><span class="text-[11px] opacity-80 tabular-nums">{{ tab.count }}</span>
           </button>
         </div>
       </section>
 
-      <div v-if="timelineGroups.length" class="timeline-groups">
-        <section v-for="group in timelineGroups" :key="group.key" class="timeline-group">
-          <div class="timeline-date">
-            <span>{{ group.label }}</span>
-            <span class="muted text-xs tabular">{{ group.items.length }} 条</span>
+      <div v-if="timelineGroups.length" class="flex flex-col gap-4">
+        <section v-for="group in timelineGroups" :key="group.key" class="stack">
+          <div class="flex items-baseline gap-2 px-1 font-[650] text-[13px]">
+            <span>{{ group.label }}</span><span class="dim text-xs tabular-nums">{{ group.items.length }} 条</span>
           </div>
-          <div class="surface timeline-list">
+          <div class="surface overflow-hidden divide-y divide-[var(--line)]">
             <RouterLink
               v-for="run in group.items"
               :key="run.id"
               :to="{ name: 'run', params: { id: run.id } }"
-              class="timeline-row"
+              class="flex items-center gap-3.5 px-4 py-3 hover:bg-[var(--ui-bg-muted)] transition-colors"
             >
-              <span class="timeline-time tabular muted" :title="dateTime(run.startedAt)">{{
-                timeOnly(run.startedAt)
+              <span class="w-16 text-xs tabular-nums dim shrink-0" :title="dateTime(run.startedAt)">{{
+                new Date(run.startedAt).toLocaleTimeString('zh-CN', { hour12: false })
               }}</span>
-              <span class="timeline-axis">
-                <span class="timeline-node" :class="statusClass(run.status)" />
-              </span>
-              <div class="timeline-body">
-                <div class="timeline-head">
+              <span class="grid place-items-center w-3.5 shrink-0"
+                ><span
+                  class="w-[9px] h-[9px] rounded-full"
+                  :class="
+                    run.status === 'success'
+                      ? 'bg-[var(--success)]'
+                      : run.status === 'failed'
+                        ? 'bg-[var(--danger)]'
+                        : 'bg-[var(--dim)]'
+                  "
+              /></span>
+              <div class="flex-1 min-w-0 grid gap-1">
+                <div class="row min-w-0">
                   <strong class="truncate">{{ run.name }}</strong>
-                  <span v-if="run.source" class="source-tag">{{ sourceLabels[run.source] }}</span>
-                  <span class="status" :class="statusClass(run.status)">{{ runLabels[run.status] }}</span>
+                  <span
+                    v-if="run.source"
+                    class="inline-flex items-center w-fit px-[7px] py-0.5 rounded-md text-[11px] text-[var(--ui-text-toned)] bg-[var(--ui-bg-muted)] border border-[var(--line)] whitespace-nowrap"
+                    >{{ sourceLabels[run.source] }}</span
+                  >
+                  <span class="status" :class="{ online: run.status === 'success', danger: run.status === 'failed' }">{{
+                    runLabels[run.status]
+                  }}</span>
                 </div>
-                <div class="timeline-sub muted">
-                  <span class="tabular">耗时 {{ runDuration(run) }}</span>
-                  <span>·</span>
-                  <span class="tabular">{{ run.steps.length }} 个已执行节点</span>
-                  <template v-if="failedStepError(run)">
-                    <span>·</span>
-                    <span class="error-text truncate">{{ failedStepError(run) }}</span>
-                  </template>
+                <div class="flex items-center gap-1.5 text-xs dim min-w-0">
+                  <span class="tabular-nums"
+                    >耗时
+                    {{ formatDuration(run.startedAt, run.finishedAt, run.status === 'running' ? '进行中' : '—') }}</span
+                  >
+                  <span>·</span><span class="tabular-nums">{{ run.steps.length }} 个已执行节点</span>
+                  <template v-if="run.steps.find((s) => s.error)?.error"
+                    ><span>·</span
+                    ><span class="text-[var(--danger)] truncate">{{
+                      run.steps.find((s) => s.error)?.error
+                    }}</span></template
+                  >
                 </div>
               </div>
-              <UIcon name="i-lucide-chevron-right" class="muted shrink-0" />
+              <UIcon name="i-lucide-chevron-right" class="dim shrink-0" />
             </RouterLink>
           </div>
         </section>
       </div>
-      <div v-else class="surface empty-state">
+      <div v-else class="surface min-h-[315px] grid place-items-center content-center gap-[13px]">
         <span class="empty-icon"><UIcon name="i-lucide-history" /></span>
         <h2>{{ allRuns.length ? '没有匹配的运行记录' : '暂无运行记录' }}</h2>
         <UButton v-if="hasActiveFilters" color="neutral" variant="soft" size="sm" @click="resetFilters"
@@ -305,13 +258,13 @@ function timeOnly(value: string): string {
         >
       </div>
 
-      <footer v-if="filteredRuns.length" class="runs-pagination">
-        <span class="muted text-xs tabular">
-          第 {{ (page - 1) * pageSize + 1 }}–{{ Math.min(page * pageSize, filteredRuns.length) }} 条，共
-          {{ filteredRuns.length }} 条
-        </span>
-        <div class="runs-pagination-controls">
-          <USelect v-model="pageSize" :items="pageSizeOptions" size="xs" class="runs-page-size" />
+      <footer v-if="filteredRuns.length" class="row-between flex-wrap pt-1 pb-2">
+        <span class="dim text-xs tabular-nums"
+          >第 {{ (page - 1) * pageSize + 1 }}–{{ Math.min(page * pageSize, filteredRuns.length) }} 条，共
+          {{ filteredRuns.length }} 条</span
+        >
+        <div class="row">
+          <USelect v-model="pageSize" :items="pageSizeOptions" size="xs" class="w-24" />
           <UPagination
             v-model:page="page"
             :total="filteredRuns.length"
@@ -324,204 +277,3 @@ function timeOnly(value: string): string {
     </main>
   </div>
 </template>
-
-<style scoped>
-/* 独立滚动容器并预留固定滚动条沟槽，避免竖向滚动条出现/消失时导致居中页面横向抖动 */
-.runs-scroll {
-  height: 100%;
-  overflow-y: auto;
-  scrollbar-gutter: stable;
-}
-.runs-page {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-.runs-page .page-heading {
-  margin-bottom: 2px;
-  flex-wrap: wrap;
-}
-.source-tag {
-  display: inline-flex;
-  align-items: center;
-  width: fit-content;
-  padding: 2px 7px;
-  border-radius: 6px;
-  font-size: 11px;
-  color: var(--ui-text-toned);
-  background: var(--ui-bg-muted);
-  border: 1px solid var(--line);
-  white-space: nowrap;
-}
-
-/* 筛选工具栏与状态分类胶囊 */
-.runs-toolbar {
-  padding: 12px 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-.runs-toolbar-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-.runs-search {
-  width: 260px;
-  flex: 1 1 200px;
-  max-width: 360px;
-}
-.runs-select-flow {
-  width: 190px;
-}
-.runs-select-source {
-  width: 120px;
-}
-.runs-reset-btn {
-  margin-left: auto;
-}
-.status-pills {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-.pill-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 10px;
-  border-radius: 999px;
-  font-size: 12px;
-  color: var(--dim);
-  background: var(--ui-bg-muted);
-  border: 1px solid var(--line);
-  transition:
-    background 0.12s,
-    border-color 0.12s,
-    color 0.12s;
-}
-.pill-btn:hover {
-  color: var(--ui-text-highlighted);
-  border-color: var(--ui-border-accented);
-}
-.pill-btn.active {
-  background: var(--surface);
-  color: var(--ui-text-highlighted);
-  border-color: var(--accent);
-  font-weight: 600;
-}
-.pill-btn.active.success {
-  color: var(--success);
-  border-color: var(--success-border);
-  background: var(--success-bg);
-}
-.pill-btn.active.danger {
-  color: var(--danger);
-  border-color: var(--danger-border);
-  background: var(--danger-bg);
-}
-.pill-count {
-  font-size: 11px;
-  opacity: 0.8;
-  font-variant-numeric: tabular-nums;
-}
-
-/* 时间轴日期分组 */
-.timeline-groups {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-.timeline-group {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.timeline-date {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  padding: 0 4px;
-  font-weight: 650;
-  font-size: 13px;
-}
-.timeline-list {
-  overflow: hidden;
-}
-.timeline-row {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  padding: 12px 16px;
-  transition: background 0.12s;
-}
-.timeline-row + .timeline-row {
-  border-top: 1px solid var(--line);
-}
-.timeline-row:hover {
-  background: var(--ui-bg-muted);
-}
-.timeline-time {
-  width: 64px;
-  font-size: 12px;
-  flex: none;
-}
-.timeline-axis {
-  display: grid;
-  place-items: center;
-  width: 14px;
-  flex: none;
-}
-.timeline-node {
-  width: 9px;
-  height: 9px;
-  border-radius: 999px;
-  background: var(--dim);
-}
-.timeline-node.online {
-  background: var(--success);
-}
-.timeline-node.danger {
-  background: var(--danger);
-}
-.timeline-body {
-  flex: 1;
-  min-width: 0;
-  display: grid;
-  gap: 4px;
-}
-.timeline-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  min-width: 0;
-}
-.timeline-sub {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  min-width: 0;
-}
-
-/* 底部分页 */
-.runs-pagination {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  padding: 4px 2px;
-}
-.runs-pagination-controls {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-.runs-page-size {
-  width: 104px;
-}
-</style>

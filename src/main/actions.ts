@@ -1,9 +1,9 @@
-import { open, stat } from 'node:fs/promises'
+import { COPYFILE_EXCL } from 'node:constants'
+import { copyFile, lstat, mkdir, open, readdir, rm, rmdir, stat } from 'node:fs/promises'
 import { isIPv4 } from 'node:net'
-import { isAbsolute, normalize } from 'node:path'
+import { dirname, isAbsolute, join, normalize, parse, relative, resolve, sep } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
 import writeFileAtomic from 'write-file-atomic'
-import { JSONPath } from 'jsonpath-plus'
 import type { RunStep } from '../shared/ipc'
 import {
   evaluate,
@@ -15,50 +15,47 @@ import {
   type FlowNode
 } from '../shared/workflow'
 import { fetchData, runLlm, type AiOptions, type Fetch } from './network'
-import { copyLocalPath } from './file-copy'
+import { isMissing, queryJsonPath, toHeaders } from './utils'
 
-type Action = Exclude<
+type Action = Extract<
   FlowNode,
   {
     type:
-      | 'manual'
-      | 'interval'
-      | 'fileWatch'
-      | 'httpPoll'
-      | 'system'
-      | 'input'
-      | 'call'
-      | 'parallel'
-      | 'collect'
-      | 'valueChange'
+      | 'condition'
+      | 'http'
+      | 'output'
+      | 'extract'
+      | 'vote'
+      | 'data'
+      | 'notification'
+      | 'fileRead'
+      | 'fileWrite'
+      | 'fileCopy'
+      | 'llm'
+      | 'delay'
   }
 >
 type Outputs = Record<string, unknown>
 
-function localPath(template: string, outputs: Outputs): string {
-  const path = renderTemplate(template.trim(), outputs)
-  if (!isAbsolute(path) || /^\\\\[?.]\\/.test(path)) throw new Error('文件路径无效')
-  return normalize(path)
+const localPath = (template: string, outputs: Outputs): string => {
+  const target = renderTemplate(template.trim(), outputs)
+  if (!isAbsolute(target) || /^\\\\[?.]\\/.test(target)) throw new Error('文件路径无效')
+  return normalize(target)
 }
 
 function convert(value: unknown, mode: 'keep' | 'text' | 'number' | 'boolean'): unknown {
-  switch (mode) {
-    case 'keep':
-      return value
-    case 'text':
-      return typeof value === 'string' ? value : JSON.stringify(value)
-    case 'number': {
-      if (typeof value === 'number' && Number.isFinite(value)) return value
-      if (typeof value === 'boolean') return Number(value)
-      if (typeof value === 'string' && value.trim() && Number.isFinite(Number(value))) return Number(value)
-      throw new Error('无法转换为数字')
-    }
-    case 'boolean':
-      if (typeof value === 'boolean') return value
-      if (value === 1 || value === '1' || value === 'true') return true
-      if (value === 0 || value === '0' || value === 'false') return false
-      throw new Error('无法转换为布尔值')
+  if (mode === 'keep') return value
+  if (mode === 'text') return typeof value === 'string' ? value : JSON.stringify(value)
+  if (mode === 'number') {
+    if (typeof value === 'number' && Number.isFinite(value)) return value
+    if (typeof value === 'boolean') return Number(value)
+    if (typeof value === 'string' && value.trim() && Number.isFinite(Number(value))) return Number(value)
+    throw new Error('无法转换为数字')
   }
+  if (typeof value === 'boolean') return value
+  if (value === 1 || value === '1' || value === 'true') return true
+  if (value === 0 || value === '0' || value === 'false') return false
+  throw new Error('无法转换为布尔值')
 }
 
 async function readLocalFile(path: string, signal: AbortSignal): Promise<string> {
@@ -67,12 +64,127 @@ async function readLocalFile(path: string, signal: AbortSignal): Promise<string>
   const file = await open(path, 'r')
   try {
     if (!(await file.stat()).isFile()) throw new Error('请选择普通文件')
-    const stream = file.createReadStream({ encoding: 'utf8', autoClose: false, signal })
-    let content = ''
-    for await (const chunk of stream) content += chunk
-    return content
+    return await file.readFile({ encoding: 'utf8', signal })
   } finally {
     await file.close()
+  }
+}
+
+async function inspect(path: string) {
+  try {
+    const info = await lstat(path, { bigint: true })
+    if (!info.isFile() && !info.isDirectory()) throw new Error(`仅支持普通文件和目录：${path}`)
+    return info
+  } catch (error) {
+    if (isMissing(error)) return
+    throw error
+  }
+}
+
+async function checkParents(path: string): Promise<void> {
+  for (let parent = dirname(path), next = dirname(parent); ; parent = next, next = dirname(parent)) {
+    const info = await inspect(parent)
+    if (info && !info.isDirectory()) throw new Error(`上级路径不是目录：${parent}`)
+    if (next === parent) return
+  }
+}
+
+async function readTree(root: string, isDirectory: boolean, signal: AbortSignal) {
+  const entries = [{ path: '', isDirectory }]
+  for (const entry of entries) {
+    signal.throwIfAborted()
+    if (!entry.isDirectory) continue
+    for (const name of await readdir(join(root, entry.path))) {
+      signal.throwIfAborted()
+      const child = join(entry.path, name)
+      const info = await inspect(join(root, child))
+      if (!info) throw new Error(`扫描期间路径已消失：${join(root, child)}`)
+      entries.push({ path: child, isDirectory: info.isDirectory() })
+    }
+  }
+  return entries
+}
+
+async function copyLocalPath(
+  sourcePath: string,
+  destinationPath: string,
+  options: { overwrite: boolean; mirror: boolean },
+  signal: AbortSignal
+) {
+  const source = resolve(sourcePath)
+  const destination = resolve(destinationPath)
+  const { mirror } = options
+  const overwrite = mirror || options.overwrite
+  const includes = (a: string, b: string) => {
+    const rest = relative(a, b)
+    return !rest || (!isAbsolute(rest) && rest !== '..' && !rest.startsWith(`..${sep}`))
+  }
+  if (includes(source, destination) || includes(destination, source))
+    throw new Error('源路径与目标路径不能相同或互相包含')
+  if (mirror && destination === parse(destination).root) throw new Error('文件系统根目录不能作为镜像目标')
+  signal.throwIfAborted()
+  await checkParents(source)
+  await checkParents(destination)
+  const origin = await inspect(source)
+  if (!origin) throw new Error('复制源不存在')
+  const isDirectory = origin.isDirectory()
+  if (mirror && !isDirectory) throw new Error('完整镜像需要目录作为复制源')
+  const sourceEntries = await readTree(source, isDirectory, signal)
+  const targetInfo = await inspect(destination)
+  const targetEntries = mirror && targetInfo ? await readTree(destination, targetInfo.isDirectory(), signal) : []
+  if (!mirror) {
+    for (const entry of sourceEntries) {
+      signal.throwIfAborted()
+      const target = join(destination, entry.path)
+      const existing = await inspect(target)
+      if (existing && existing.isDirectory() !== entry.isDirectory) throw new Error(`目标路径类型冲突：${target}`)
+    }
+  }
+  await mkdir(dirname(destination), { recursive: true })
+  for (const entry of sourceEntries) {
+    signal.throwIfAborted()
+    const from = join(source, entry.path)
+    const to = join(destination, entry.path)
+    const current = await inspect(from)
+    if (!current || current.isDirectory() !== entry.isDirectory) throw new Error(`复制期间源路径已变化：${from}`)
+    const existing = await inspect(to)
+    if (existing && existing.isDirectory() !== entry.isDirectory) {
+      if (!mirror) throw new Error(`目标路径类型冲突：${to}`)
+      await rm(to, { recursive: existing.isDirectory() })
+    }
+    if (entry.isDirectory) await mkdir(to, { recursive: true })
+    else if (overwrite || !existing) {
+      try {
+        await copyFile(from, to, overwrite ? 0 : COPYFILE_EXCL)
+      } catch (error) {
+        if (overwrite || (error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+        if (!(await inspect(to))?.isFile()) throw error
+      }
+    }
+  }
+  const pathKey = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p)
+  const sourcePaths = new Set(sourceEntries.map(({ path }) => pathKey(path)))
+  for (const entry of targetEntries.reverse()) {
+    if (sourcePaths.has(pathKey(entry.path))) continue
+    signal.throwIfAborted()
+    const currentRoot = await inspect(source)
+    if (!currentRoot?.isDirectory() || currentRoot.dev !== origin.dev || currentRoot.ino !== origin.ino)
+      throw new Error('镜像清理期间源目录已变化')
+    if (await inspect(join(source, entry.path))) continue
+    const to = join(destination, entry.path)
+    const existing = await inspect(to)
+    if (!existing) continue
+    if (existing.isDirectory() !== entry.isDirectory) throw new Error(`镜像清理期间目标路径已变化：${to}`)
+    await (entry.isDirectory ? rmdir(to) : rm(to))
+  }
+  return { source, destination, isDirectory }
+}
+
+const parseJsonOrThrow = (value: string, message: string): unknown => {
+  try {
+    return JSON.parse(value)
+  } catch {
+    throw new Error(message)
   }
 }
 
@@ -90,8 +202,7 @@ export async function executeAction(
       return { matched: node.group?.match === 'any' ? rules.some(matches) : rules.every(matches) }
     }
     case 'http': {
-      const details: NonNullable<RunStep['details']> = { method: node.method }
-      trace.details = details
+      const details: NonNullable<RunStep['details']> = (trace.details = { method: node.method })
       let url: URL
       try {
         url = parseHttpUrl(renderTemplate(node.url, outputs))
@@ -101,9 +212,7 @@ export async function executeAction(
       details.host = url.host
       let headers: Headers
       try {
-        headers = new Headers(
-          node.headers.map(({ name, value }): [string, string] => [name, renderTemplate(value, outputs)])
-        )
+        headers = toHeaders(node.headers, (v) => renderTemplate(v, outputs))
       } catch {
         throw new Error('HTTP 请求头无效')
       }
@@ -135,27 +244,18 @@ export async function executeAction(
       const selector = renderTemplate(node.selector, outputs)
       if (mode === 'json') {
         if (!selector.startsWith('$')) throw new Error('JSONPath 必须以 $ 开头')
-        let matches: unknown[]
+        if (typeof value === 'string') value = parseJsonOrThrow(value, '输入不是有效 JSON，或 JSONPath 无法解析')
         try {
-          if (typeof value === 'string') value = JSON.parse(value)
-          matches = JSONPath<unknown[]>({
-            path: selector,
-            json: value as string | number | boolean | object | null,
-            eval: false,
-            wrap: true
-          })
-        } catch {
+          value = queryJsonPath(value, selector)
+        } catch (error) {
+          if (error instanceof Error && error.message === 'JSONPath 必须匹配一个值') throw error
           throw new Error('输入不是有效 JSON，或 JSONPath 无法解析')
         }
-        if (matches.length !== 1 || matches[0] === undefined) throw new Error('JSONPath 必须匹配一个值')
-        value = matches[0]
       } else if (mode === 'text') {
         if (typeof value !== 'string') throw new Error('提取需要文本')
         value = selector ? new RegExp(selector).exec(value.trim())?.[1] : value.trim()
         if (value === undefined) throw new Error('文本未匹配到捕获组')
-      } else {
-        throw new Error('提取模式无效')
-      }
+      } else throw new Error('提取模式无效')
       if (node.check === 'ipv4') {
         if (typeof value !== 'string' || !isIPv4(value.trim())) throw new Error('未提取到有效 IPv4')
         value = value.trim()
@@ -165,18 +265,19 @@ export async function executeAction(
     case 'vote': {
       const items = renderExpression(node.items, outputs)
       if (!Array.isArray(items)) throw new Error('计票需要数组')
-      const results = items.map((item, index) => ({
-        index,
-        item,
-        value: node.field ? readField({ item }, `item.${node.field}`) : item
-      }))
-      return tallyVotes(results)
+      return tallyVotes(
+        items.map((item, index) => ({
+          index,
+          item,
+          value: node.field ? readField({ item }, `item.${node.field}`) : item
+        }))
+      )
     }
     case 'data':
       return {
         value: node.mapping
           ? Object.fromEntries(
-              node.mapping.map((field) => [field.key.trim(), convert(renderJson(field.value, outputs), field.convert)])
+              node.mapping.map((f) => [f.key.trim(), convert(renderJson(f.value, outputs), f.convert)])
             )
           : renderJson(JSON.parse(node.value), outputs)
       }
@@ -191,17 +292,22 @@ export async function executeAction(
     }
     case 'fileRead':
     case 'fileWrite': {
-      const details: NonNullable<RunStep['details']> = { format: node.format }
-      trace.details = details
+      const details: NonNullable<RunStep['details']> = (trace.details = { format: node.format })
       const path = localPath(node.path, outputs)
       details.path = path
       if (node.type === 'fileRead') {
         const content = await readLocalFile(path, signal)
-        return { path, content: node.format === 'json' ? parseFileJson(content.replace(/^\uFEFF/, '')) : content }
+        return {
+          path,
+          content:
+            node.format === 'json'
+              ? parseJsonOrThrow(content.replace(/^\uFEFF/, ''), '文件内容不是有效的 JSON')
+              : content
+        }
       }
       const value =
         node.format === 'json'
-          ? JSON.stringify(renderJson(parseFileJson(node.content), outputs))
+          ? JSON.stringify(renderJson(parseJsonOrThrow(node.content, '文件内容不是有效的 JSON'), outputs))
           : renderTemplate(node.content, outputs)
       signal.throwIfAborted()
       try {
@@ -218,8 +324,7 @@ export async function executeAction(
       return copyLocalPath(source, destination, node, signal)
     }
     case 'llm': {
-      const details: NonNullable<RunStep['details']> = { format: node.format }
-      trace.details = details
+      const details: NonNullable<RunStep['details']> = (trace.details = { format: node.format })
       const prompt = renderTemplate(node.prompt, outputs)
       if (!prompt.trim()) throw new Error('用户提示为空')
       const ai = services.ai()
@@ -238,19 +343,11 @@ export async function executeAction(
 export function tallyVotes(rows: { index: number; item: unknown; value?: unknown; error?: string }[]) {
   const counts = new Map<string, number>()
   for (const row of rows) {
-    if (row.error !== undefined) continue
-    if (typeof row.value === 'string' && row.value) counts.set(row.value, (counts.get(row.value) ?? 0) + 1)
+    if (row.error === undefined && typeof row.value === 'string' && row.value)
+      counts.set(row.value, (counts.get(row.value) ?? 0) + 1)
   }
   const winnerVotes = [...counts.values()].reduce((highest, count) => Math.max(highest, count), 0)
   const winners = [...counts.keys()].filter((key) => counts.get(key) === winnerVotes)
   if (winners.length !== 1) throw new Error(winnerVotes ? '最高票平票' : '没有有效的计票结果')
   return { winner: winners[0], winnerVotes, votes: Object.fromEntries(counts), results: rows }
-}
-
-function parseFileJson(value: string): unknown {
-  try {
-    return JSON.parse(value)
-  } catch {
-    throw new Error('文件内容不是有效的 JSON')
-  }
 }

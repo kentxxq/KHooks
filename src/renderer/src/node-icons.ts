@@ -25,27 +25,15 @@ export const nodeIcons = {
   valueChange: 'i-lucide-diff'
 } as const
 
-export const nodeTones = {
-  manual: 'trigger',
-  interval: 'trigger',
-  fileWatch: 'trigger',
-  system: 'trigger',
-  input: 'neutral',
-  output: 'neutral',
-  condition: 'logic',
-  parallel: 'logic',
-  delay: 'logic',
-  data: 'logic',
-  extract: 'logic',
-  vote: 'logic',
-  collect: 'logic',
-  valueChange: 'logic',
-  httpPoll: 'action',
-  http: 'action',
-  notification: 'action',
-  fileRead: 'action',
-  fileWrite: 'action',
-  fileCopy: 'action',
-  llm: 'action',
-  call: 'workflow'
-} as const satisfies Record<FlowNode['type'], 'trigger' | 'neutral' | 'logic' | 'action' | 'workflow'>
+type Tone = 'trigger' | 'neutral' | 'logic' | 'action' | 'workflow'
+const groups: [Tone, FlowNode['type'][]][] = [
+  ['trigger', ['manual', 'interval', 'fileWatch', 'system']],
+  ['neutral', ['input', 'output']],
+  ['logic', ['condition', 'parallel', 'collect', 'vote', 'delay', 'data', 'extract', 'valueChange']],
+  ['action', ['httpPoll', 'http', 'notification', 'fileRead', 'fileWrite', 'fileCopy', 'llm']],
+  ['workflow', ['call']]
+]
+export const nodeTones = Object.fromEntries(groups.flatMap(([tone, types]) => types.map((t) => [t, tone]))) as Record<
+  FlowNode['type'],
+  Tone
+>

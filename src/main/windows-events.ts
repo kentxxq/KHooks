@@ -10,12 +10,10 @@ export const eventSchema = z.strictObject({
   appId: z
     .string()
     .nullish()
-    .transform((value) => value ?? null),
+    .transform((v) => v ?? null),
   triggeredAt: z.iso.datetime()
 })
-type Event = z.infer<typeof eventSchema>
-type Listener = (event: Event) => void
-
+type Listener = (event: z.infer<typeof eventSchema>) => void
 export interface SystemEventSource {
   subscribe(signal: AbortSignal, listener: Listener): void
 }
@@ -42,9 +40,8 @@ export class WindowsEvents implements SystemEventSource {
         clearTimeout(this.retry)
         this.retry = undefined
         this.delay = 1000
-        const child = this.child
+        this.child?.kill()
         this.child = undefined
-        child?.kill()
       },
       { once: true }
     )
@@ -53,10 +50,10 @@ export class WindowsEvents implements SystemEventSource {
 
   private start(): void {
     if (!this.listeners.size) return
-    const child = spawn(this.executable, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
-    this.child = child
+    const child = (this.child = spawn(this.executable, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }))
     const started = Date.now()
     const stdout = createInterface({ input: child.stdout })
+    const stderr = createInterface({ input: child.stderr })
     stdout.on('line', (line) => {
       if (this.child !== child) return
       try {
@@ -66,9 +63,8 @@ export class WindowsEvents implements SystemEventSource {
         this.report('Windows 事件数据无效')
       }
     })
-    const stderr = createInterface({ input: child.stderr })
     stderr.on('line', (line) => {
-      if (this.child === child) this.report('Windows 事件监听：' + line)
+      if (this.child === child) this.report(`Windows 事件监听：${line}`)
     })
     child.stdin.on('error', () => {})
     const reconnect = (message: string) => {

@@ -6,6 +6,7 @@ import { Slice } from '@tiptap/pm/model'
 import { Plugin } from '@tiptap/pm/state'
 import type { Editor } from '@tiptap/vue-3'
 import { exactFieldRef, formatFieldRef, replaceFieldRefs } from '../../../shared/workflow'
+import { btnGhost } from '../model'
 
 defineOptions({ inheritAttrs: false })
 
@@ -34,20 +35,20 @@ const suggestions = computed(() => ({
   allow: ({ state, range }: { state: Editor['state']; range: { from: number; to: number } }) =>
     !props.fieldPath || (range.from === 1 && range.to === state.doc.content.size - 1)
 }))
-
-function mention(id: string): JSONContent {
-  return { type: 'mention', attrs: { id, label: labels.value.get(id) ?? id } }
-}
+const mentionMenus = [
+  { char: '@', key: undefined },
+  { char: '＠', key: 'fullwidthMentionMenu' }
+] as const
+const mention = (id: string): JSONContent => ({ type: 'mention', attrs: { id, label: labels.value.get(id) ?? id } })
 
 function toDocument(template: string): JSONContent {
   let line: JSONContent[] = []
   const paragraphs: JSONContent[] = [{ type: 'paragraph', content: line }]
-  function appendText(text: string): void {
+  const appendText = (text: string) => {
     for (const part of text.split(/(\r\n|\r|\n)/)) {
-      if (part === '\r\n' || part === '\r' || part === '\n') {
-        line = []
-        paragraphs.push({ type: 'paragraph', attrs: { lineEnding: part }, content: line })
-      } else if (part) line.push({ type: 'text', text: part })
+      if (part === '\r\n' || part === '\r' || part === '\n')
+        paragraphs.push({ type: 'paragraph', attrs: { lineEnding: part }, content: (line = []) })
+      else if (part) line.push({ type: 'text', text: part })
     }
   }
   if (props.fieldPath) {
@@ -66,50 +67,45 @@ function toDocument(template: string): JSONContent {
   return { type: 'doc', content: paragraphs }
 }
 
-function toValue(doc: JSONContent): string {
-  return (doc.content ?? [])
-    .map((paragraph, index) => {
-      const prefix = index ? (paragraph.attrs?.lineEnding ?? '\n') : ''
-      return (
-        prefix +
-        (paragraph.content ?? [])
-          .map((node) => {
-            if (node.type === 'hardBreak') return '\n'
-            if (node.type === 'mention') {
-              const id = String(node.attrs?.id ?? '')
-              return props.fieldPath ? id : formatFieldRef(id)
-            }
-            return node.text ?? ''
-          })
+const toValue = (doc: JSONContent): string =>
+  (doc.content ?? [])
+    .map(
+      (p, i) =>
+        (i ? (p.attrs?.lineEnding ?? '\n') : '') +
+        (p.content ?? [])
+          .map((n) =>
+            n.type === 'hardBreak'
+              ? '\n'
+              : n.type === 'mention'
+                ? props.fieldPath
+                  ? String(n.attrs?.id ?? '')
+                  : formatFieldRef(String(n.attrs?.id ?? ''))
+                : (n.text ?? '')
+          )
           .join('')
-      )
-    })
+    )
     .join('')
-}
 
-const variableDocument = Extension.create({
-  name: 'variableDocument',
-  addGlobalAttributes() {
+const extensions = [
+  Extension.create({
+    name: 'variableDocument',
     // 段落保存原换行符，避免编辑文件内容时改写其他行。
-    return [
+    addGlobalAttributes: () => [
       { types: ['paragraph'], attributes: { lineEnding: { default: null, rendered: false, keepOnSplit: false } } }
-    ]
-  },
-  addProseMirrorPlugins() {
-    return [
+    ],
+    addProseMirrorPlugins: () => [
       new Plugin({
-        filterTransaction(transaction, state) {
-          if (!transaction.docChanged || props.maxlength === undefined) return true
-          const length = toValue(transaction.doc.toJSON()).length
-          if (length <= props.maxlength || length < toValue(state.doc.toJSON()).length) return true
-          toast.add({ title: props.label + '超过长度上限', color: 'error' })
+        filterTransaction(tr, state) {
+          if (!tr.docChanged || props.maxlength === undefined) return true
+          const len = toValue(tr.doc.toJSON()).length
+          if (len <= props.maxlength || len < toValue(state.doc.toJSON()).length) return true
+          toast.add({ title: `${props.label}超过长度上限`, color: 'error' })
           return false
         }
       })
     ]
-  }
-})
-const extensions = [variableDocument]
+  })
+]
 
 const editorProps: NonNullable<Editor['options']['editorProps']> = {
   attributes: {
@@ -118,17 +114,15 @@ const editorProps: NonNullable<Editor['options']['editorProps']> = {
     'aria-label': props.label,
     'aria-multiline': String(Boolean(props.rows)),
     'aria-readonly': String(props.readonly),
-    style: '--variable-rows: ' + (props.rows ?? 1)
+    style: `--variable-rows: ${props.rows ?? 1}`
   },
   handleDOMEvents: {
-    blur() {
+    blur: () => {
       content.value = toDocument(value.value)
       return false
     }
   },
-  handleKeyDown(_view, event) {
-    return !props.rows && event.key === 'Enter' && !event.isComposing
-  },
+  handleKeyDown: (_view, e) => !props.rows && e.key === 'Enter' && !e.isComposing,
   handlePaste(view, event) {
     const clipboard = event.clipboardData?.getData('text/plain')
     if (!clipboard) return Boolean(event.clipboardData)
@@ -138,9 +132,7 @@ const editorProps: NonNullable<Editor['options']['editorProps']> = {
     view.dispatch(view.state.tr.replaceSelection(new Slice(doc.content, 1, 1)).scrollIntoView())
     return true
   },
-  clipboardTextSerializer(slice) {
-    return toValue({ type: 'doc', content: slice.content.toJSON() ?? [] })
-  }
+  clipboardTextSerializer: (slice) => toValue({ type: 'doc', content: slice.content.toJSON() ?? [] })
 }
 
 watch(value, (updated) => {
@@ -159,21 +151,16 @@ watch(modalTarget, async (target) => {
   await nextTick()
   if (expanded.value) editorRef.value?.editor?.commands.focus(undefined, { scrollIntoView: false })
 })
-
-function edit(document: JSONContent): void {
-  content.value = document
-  value.value = toValue(document)
-}
 </script>
 
 <template>
-  <div v-if="expandable" class="section-row">
-    <label @click="editorRef?.editor?.commands.focus()">{{ label }}</label>
+  <div v-if="expandable" class="row-between">
+    <label class="lbl" @click="editorRef?.editor?.commands.focus()">{{ label }}</label>
     <UModal v-model:open="expanded" :title="label" :ui="{ content: 'sm:max-w-3xl' }">
-      <UButton color="neutral" variant="ghost" size="xs" icon="i-lucide-maximize-2" :aria-label="'放大' + label" />
-      <template #close="{ ui }">
-        <UButton color="neutral" variant="ghost" icon="i-lucide-x" :aria-label="'关闭' + label" :class="ui.close()" />
-      </template>
+      <UButton v-bind="btnGhost" icon="i-lucide-maximize-2" :aria-label="'放大' + label" />
+      <template #close="{ ui }"
+        ><UButton color="neutral" variant="ghost" icon="i-lucide-x" :aria-label="'关闭' + label" :class="ui.close()"
+      /></template>
       <template #body><div ref="modalTarget" /></template>
     </UModal>
   </div>
@@ -191,21 +178,19 @@ function edit(document: JSONContent): void {
       :editor-props="editorProps"
       class="variable-input"
       :class="[attrs.class, { 'variable-input-single': !rows, 'variable-input-expanded': expanded && modalTarget }]"
-      @update:model-value="edit"
+      @update:model-value="
+        content = $event;
+        value = toValue($event)
+      "
     >
       <template v-if="!readonly && fields.length">
         <UEditorMentionMenu
+          v-for="m in mentionMenus"
+          :key="m.char"
           :editor="editor"
           :items="fields"
-          :filter-fields="filterFields"
-          :append-to="appendMenu"
-          :suggestion="suggestions"
-        />
-        <UEditorMentionMenu
-          :editor="editor"
-          :items="fields"
-          char="＠"
-          plugin-key="fullwidthMentionMenu"
+          :char="m.char"
+          :plugin-key="m.key"
           :filter-fields="filterFields"
           :append-to="appendMenu"
           :suggestion="suggestions"

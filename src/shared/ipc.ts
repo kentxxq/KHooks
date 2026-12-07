@@ -29,7 +29,6 @@ export type Run = {
   edges: string[]
   workflow: Workflow
 }
-
 export type Theme = 'light' | 'dark'
 export type ExternalLink = 'releases' | 'changelog'
 export type Settings = {
@@ -56,13 +55,7 @@ export type Update = {
   percent?: number
   error?: string
 }
-export type Snapshot = {
-  workflows: Workflow[]
-  runs: Run[]
-  settings: Settings
-  update: Update
-  version: string
-}
+export type Snapshot = { workflows: Workflow[]; runs: Run[]; settings: Settings; update: Update; version: string }
 
 export interface Desktop {
   snapshot(): Promise<Snapshot>
@@ -78,9 +71,20 @@ export interface Desktop {
   setAutoCheckUpdate(enabled: boolean): Promise<void>
   generate(prompt: string): Promise<Workflow>
   revise(prompt: string, draft: Graph): Promise<Graph>
+  reviseWithDebug(
+    id: string,
+    draft: Graph,
+    expectation: string,
+    inputs: Record<string, unknown>,
+    entryNodeId: string
+  ): Promise<Graph>
   update(action: 'check' | 'apply'): Promise<Update>
   openExternal(target: ExternalLink): Promise<void>
   subscribe(callback: () => void): () => void
   onNavigate(callback: (path: string) => void): () => void
 }
 export type Invocation = Exclude<keyof Desktop, 'subscribe' | 'onNavigate'>
+export const invocations =
+  'snapshot getWorkflow save remove enable run pickPath settings testAi setTheme setAutoCheckUpdate generate revise reviseWithDebug update openExternal'.split(
+    ' '
+  ) as readonly Invocation[]

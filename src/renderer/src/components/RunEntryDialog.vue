@@ -1,32 +1,28 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { Graph } from '../../../shared/workflow'
-import { entryOptions } from '../model'
+import { btnOut, entryOptions } from '../model'
 
 const props = defineProps<{ graph?: Graph }>()
 const emit = defineEmits<{ select: [entryNodeId: string]; close: [] }>()
 const options = computed(() => (props.graph ? entryOptions(props.graph) : []))
-
-function select(entryNodeId: string): void {
-  emit('select', entryNodeId)
-  emit('close')
-}
 </script>
 
 <template>
   <UModal :open="Boolean(graph)" title="选择运行入口" @update:open="!$event && emit('close')">
     <template #body>
-      <div class="fields">
+      <div class="stack">
         <UButton
           v-for="option in options"
           :key="option.value"
-          color="neutral"
-          variant="outline"
+          v-bind="btnOut"
           icon="i-lucide-play"
-          @click="select(option.value)"
+          @click="
+            emit('select', option.value);
+            emit('close')
+          "
+          >{{ option.label }}</UButton
         >
-          {{ option.label }}
-        </UButton>
       </div>
     </template>
   </UModal>

@@ -2,8 +2,10 @@ import { randomUUID } from 'node:crypto'
 import { lstat, mkdir, readFile, rename } from 'node:fs/promises'
 import { basename, dirname } from 'node:path'
 import writeFileAtomic from 'write-file-atomic'
+import { z } from 'zod'
 import type { Run, RunSource, Theme } from '../shared/ipc'
 import { isTrigger, validateWorkflow, workflowSchema, type Workflow } from '../shared/workflow'
+import { errorMessage } from './utils'
 
 export type QueuedTask = {
   id: string
@@ -15,7 +17,6 @@ export type QueuedTask = {
   source?: RunSource
   entryNodeId: string
 }
-
 export type State = {
   version: 2
   theme: Theme
@@ -28,9 +29,14 @@ export type State = {
   ai: { url: string; model: string; encryptedKey: string }
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-}
+const stateSchema = z.looseObject({
+  version: z.literal(2),
+  workflows: z.array(z.unknown()),
+  runs: z.array(z.looseObject({ status: z.string(), steps: z.array(z.unknown()), edges: z.array(z.unknown()) })),
+  pollBaselines: z.record(z.string(), z.unknown()),
+  clockDates: z.record(z.string(), z.array(z.unknown())),
+  ai: z.looseObject({ url: z.string(), model: z.string(), encryptedKey: z.string() })
+})
 
 export class Storage {
   state: State = {
@@ -64,8 +70,7 @@ export class Storage {
         await rename(this.file, backup)
       } catch {
         this.writesBlocked = true
-        this.report('无法备份本地数据，应用使用默认配置启动，当前会话暂停保存。')
-        return
+        return this.report('无法备份本地数据，应用使用默认配置启动，当前会话暂停保存。')
       }
       this.report(`无法加载本地数据，原文件已备份为 ${basename(backup)}，应用使用默认配置启动。`)
     }
@@ -79,66 +84,61 @@ export class Storage {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
       throw error
     }
-    const loaded: State | null = JSON.parse(raw)
-    if (
-      loaded?.version !== 2 ||
-      !Array.isArray(loaded.workflows) ||
-      !Array.isArray(loaded.runs) ||
-      loaded.runs.some(
-        (run) => !run || typeof run.status !== 'string' || !Array.isArray(run.steps) || !Array.isArray(run.edges)
-      ) ||
-      !isRecord(loaded.pollBaselines) ||
-      !isRecord(loaded.clockDates) ||
-      Object.values(loaded.clockDates).some((dates) => !Array.isArray(dates)) ||
-      !isRecord(loaded.ai) ||
-      typeof loaded.ai.url !== 'string' ||
-      typeof loaded.ai.model !== 'string' ||
-      typeof loaded.ai.encryptedKey !== 'string'
-    ) {
-      throw new Error('本地数据格式无效')
-    }
-    // 单个流程/队列项损坏时降级剔除并上报,而不是拒绝启动。
-    const label = (item: unknown, index: number): string => {
+    const rawJson = JSON.parse(raw) as unknown
+    if (!stateSchema.safeParse(rawJson).success) throw new Error('本地数据格式无效')
+    const loaded = rawJson as State
+    const label = (item: unknown, i: number) => {
       const name = (item as { name?: unknown } | null)?.name
-      return typeof name === 'string' && name.trim() ? `「${name}」` : `第 ${index + 1} 条`
+      return typeof name === 'string' && name.trim() ? `「${name}」` : `第 ${i + 1} 条`
     }
     let normalized = false
     let dropped = 0
-    const workflows = loaded.workflows.flatMap((flow, index) => {
-      try {
+    const keepValid = <T>(
+      items: unknown[],
+      parseItem: (item: unknown) => T,
+      formatErr: (item: unknown, i: number, msg: string) => string
+    ): T[] =>
+      items.flatMap((item, i) => {
+        try {
+          return [parseItem(item)]
+        } catch (error) {
+          dropped++
+          this.report(formatErr(item, i, errorMessage(error)))
+          return []
+        }
+      })
+
+    const workflows = keepValid(
+      loaded.workflows,
+      (flow) => {
         const parsed = workflowSchema.parse(flow)
         if (parsed.enabled && (!parsed.nodes.some(isTrigger) || validateWorkflow(parsed))) {
           parsed.enabled = false
           normalized = true
         }
-        return [parsed]
-      } catch (error) {
-        dropped++
-        this.report(`本地流程${label(flow, index)}解析失败，已跳过：${(error as Error).message}`)
-        return []
-      }
-    })
-    const queue = (Array.isArray(loaded.queue) ? loaded.queue : []).flatMap((task, index) => {
-      try {
+        return parsed
+      },
+      (flow, i, msg) => `本地流程${label(flow, i)}解析失败，已跳过：${msg}`
+    )
+    const queue = keepValid(
+      Array.isArray(loaded.queue) ? loaded.queue : [],
+      (item) => {
+        const task = item as QueuedTask
         if (typeof task.entryNodeId !== 'string' || !task.entryNodeId) throw new Error('缺少入口节点标识')
-        return [
-          {
-            ...task,
-            flow: workflowSchema.parse(task.flow),
-            dependencies: task.dependencies?.map((item) => workflowSchema.parse(item))
-          }
-        ]
-      } catch (error) {
-        dropped++
-        this.report(`本地排队任务（流程${label(task?.flow, index)}）解析失败，已丢弃：${(error as Error).message}`)
-        return []
-      }
-    })
-    for (const task of queue) {
-      if (!task.runId) continue
-      delete task.runId
-      normalized = true
-    }
+        const parsed = {
+          ...task,
+          flow: workflowSchema.parse(task.flow),
+          dependencies: task.dependencies?.map((d) => workflowSchema.parse(d))
+        }
+        if (parsed.runId) {
+          delete parsed.runId
+          normalized = true
+        }
+        return parsed
+      },
+      (item, i, msg) =>
+        `本地排队任务（流程${label((item as { flow?: unknown } | null)?.flow, i)}）解析失败，已丢弃：${msg}`
+    )
     for (const run of loaded.runs) {
       if (run.status !== 'running') continue
       run.status = 'interrupted'
@@ -146,15 +146,12 @@ export class Storage {
       normalized = true
     }
     this.state = {
-      version: 2,
+      ...this.state,
+      ...loaded,
       theme: loaded.theme === 'dark' ? 'dark' : 'light',
       autoCheckUpdate: typeof loaded.autoCheckUpdate === 'boolean' ? loaded.autoCheckUpdate : true,
       workflows,
-      pollBaselines: loaded.pollBaselines,
-      clockDates: loaded.clockDates,
-      queue,
-      runs: loaded.runs,
-      ai: loaded.ai
+      queue
     }
     if (normalized || dropped) {
       try {

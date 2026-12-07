@@ -3,100 +3,58 @@ import { computed, ref, watch } from 'vue'
 import { useToast } from '@nuxt/ui/composables/useToast'
 import type { Run, RunStep } from '../../../shared/ipc'
 import { nodeLabel, nodeNames, outputFields, type FlowNode } from '../../../shared/workflow'
-import { dateTime, formatDuration, runLabels } from '../model'
+import { btnGhost, dateTime, formatDuration, runLabels } from '../model'
 import { nodeIcons, nodeTones } from '../node-icons'
 import RunCallDetails from './RunCallDetails.vue'
-import RunIterationDetails from './RunIterationDetails.vue'
-
-type OutputMode = 'structured' | 'raw'
 
 const selected = defineModel<string>('selected', { default: '' })
-const props = withDefaults(
-  defineProps<{
-    run?: Run
-    title?: string
-    closable?: boolean
-    showStatus?: boolean
-  }>(),
-  {
-    title: '节点结果',
-    closable: false,
-    showStatus: false
-  }
-)
+const props = withDefaults(defineProps<{ run?: Run; title?: string; closable?: boolean; showStatus?: boolean }>(), {
+  title: '节点结果',
+  closable: false,
+  showStatus: false
+})
 const emit = defineEmits<{ close: [] }>()
 
 const toast = useToast()
 const onlyFailed = ref(false)
-const outputMode = ref<OutputMode>('structured')
-
-function pickDefaultStep(steps: RunStep[]): string {
-  const target = steps.find((step) => step.error) ?? steps[0]
-  return target?.nodeId ?? ''
-}
+const outputMode = ref<'structured' | 'raw'>('structured')
+const pickDefault = (steps: RunStep[]) => (steps.find((s) => s.error) ?? steps[0])?.nodeId ?? ''
 
 watch(
-  () => props.run?.id,
-  () => {
-    onlyFailed.value = false
-    selected.value = pickDefaultStep(props.run?.steps ?? [])
+  [() => props.run?.id, () => props.run?.steps.length ?? 0],
+  ([id], [prevId]) => {
+    const steps = props.run?.steps ?? []
+    if (id !== prevId) {
+      onlyFailed.value = false
+      selected.value = pickDefault(steps)
+    } else if (steps.length && (!selected.value || !steps.some((s) => s.nodeId === selected.value)))
+      selected.value = pickDefault(steps)
   },
   { immediate: true }
 )
 
-watch(
-  () => props.run?.steps.length ?? 0,
-  () => {
-    const steps = props.run?.steps ?? []
-    if (!steps.length) return
-    if (!selected.value || !steps.some((step) => step.nodeId === selected.value)) {
-      selected.value = pickDefaultStep(steps)
-    }
-  }
+const failedCount = computed(() => (props.run?.steps ?? []).filter((s) => Boolean(s.error)).length)
+const visibleSteps = computed(() =>
+  onlyFailed.value ? (props.run?.steps ?? []).filter((s) => Boolean(s.error)) : (props.run?.steps ?? [])
 )
-
-const failedCount = computed(() => (props.run?.steps ?? []).filter((step) => Boolean(step.error)).length)
-const visibleSteps = computed(() => {
-  const steps = props.run?.steps ?? []
-  return onlyFailed.value ? steps.filter((step) => Boolean(step.error)) : steps
-})
-const result = computed(() => props.run?.steps.find((step) => step.nodeId === selected.value))
-
-function findNode(step: RunStep): FlowNode | undefined {
-  return props.run?.workflow.nodes.find((item) => item.id === step.nodeId)
-}
-
-function stepLabel(step: RunStep): string {
-  const workflow = props.run?.workflow
+const result = computed(() => props.run?.steps.find((s) => s.nodeId === selected.value))
+const findNode = (step: RunStep) => props.run?.workflow.nodes.find((item) => item.id === step.nodeId)
+const stepLabel = (step: RunStep) => {
   const node = findNode(step)
-  return workflow && node ? nodeLabel(workflow, node) : (nodeNames[step.type as FlowNode['type']] ?? step.type)
+  return props.run?.workflow && node
+    ? nodeLabel(props.run.workflow, node)
+    : (nodeNames[step.type as FlowNode['type']] ?? step.type)
 }
+const stepIcon = (step: RunStep) => nodeIcons[step.type as FlowNode['type']] ?? 'i-lucide-box'
+const stepData = (step: RunStep) =>
+  !step.details
+    ? step.output
+    : { ...step.details, ...(typeof step.output === 'object' && step.output !== null ? step.output : undefined) }
 
-function stepIcon(step: RunStep): string {
-  return nodeIcons[step.type as FlowNode['type']] ?? 'i-lucide-box'
-}
-
-function stepDuration(step: RunStep): string {
-  return formatDuration(step.startedAt, step.finishedAt)
-}
-
-function stepData(step: RunStep): unknown {
-  if (!step.details) return step.output
-  const output = typeof step.output === 'object' && step.output !== null ? step.output : undefined
-  return { ...step.details, ...output }
-}
-
-type StructuredField = {
-  key: string
-  label: string
-  complex: boolean
-  display: string
-}
-
-function structuredFields(step: RunStep): StructuredField[] {
+function structuredFields(step: RunStep) {
   const data = stepData(step)
   if (data === undefined) return []
-  if (data === null || typeof data !== 'object' || Array.isArray(data)) {
+  if (data === null || typeof data !== 'object' || Array.isArray(data))
     return [
       {
         key: 'output',
@@ -105,14 +63,14 @@ function structuredFields(step: RunStep): StructuredField[] {
         display: typeof data === 'string' ? data : JSON.stringify(data, null, 2)
       }
     ]
-  }
   const node = findNode(step)
-  const labelMap = new Map<string, string>()
-  if (node) {
-    for (const field of outputFields(node, undefined, props.run?.workflow)) {
-      if (!field.key.includes('.')) labelMap.set(field.key, field.label)
-    }
-  }
+  const labelMap = new Map(
+    node
+      ? outputFields(node, undefined, props.run?.workflow)
+          .filter((f) => !f.key.includes('.'))
+          .map((f) => [f.key, f.label])
+      : []
+  )
   return Object.entries(data as Record<string, unknown>).map(([key, value]) => {
     const complex = typeof value === 'object' && value !== null
     const display =
@@ -134,15 +92,7 @@ function structuredFields(step: RunStep): StructuredField[] {
   })
 }
 
-function formatJson(value: unknown): string {
-  return JSON.stringify(value, null, 2)
-}
-
-function stepIndex(step: RunStep): number {
-  return (props.run?.steps.findIndex((item) => item.nodeId === step.nodeId) ?? -1) + 1
-}
-
-async function copyText(text: string, label = '内容'): Promise<void> {
+async function copyText(text: string, label = '内容') {
   try {
     await navigator.clipboard.writeText(text)
     toast.add({ title: `已复制${label}`, color: 'success' })
@@ -153,14 +103,16 @@ async function copyText(text: string, label = '内容'): Promise<void> {
 </script>
 
 <template>
-  <aside class="inspector split-inspector">
-    <div class="panel-title">
-      <UIcon name="i-lucide-list-checks" class="shrink-0" />
+  <aside
+    class="inspector panel-floating absolute right-3 top-[68px] bottom-3.5 w-[430px] max-[900px]:w-[min(360px,calc(100%-24px))] z-20 flex flex-col overflow-hidden"
+  >
+    <div class="panel-head">
+      <UIcon name="i-lucide-list-checks" class="shrink-0 text-[var(--ui-text-toned)]" />
       <span class="truncate">{{ title }}</span>
-      <span v-if="run" class="muted text-xs tabular shrink-0">{{ run.steps.length }} 步</span>
+      <span v-if="run" class="dim text-xs tabular-nums shrink-0">{{ run.steps.length }} 步</span>
       <span
         v-if="showStatus"
-        class="status status-inline shrink-0"
+        class="status gap-1 px-2 py-0.5 text-[11px] shrink-0"
         :class="{ online: run?.status === 'success', danger: run?.status === 'failed' }"
       >
         <UIcon v-if="!run || run.status === 'running'" name="i-lucide-loader-circle" class="animate-spin" />
@@ -173,102 +125,95 @@ async function copyText(text: string, label = '内容'): Promise<void> {
           :color="onlyFailed ? 'error' : 'neutral'"
           :variant="onlyFailed ? 'soft' : 'ghost'"
           @click="onlyFailed = !onlyFailed"
+          >失败 {{ failedCount }}</UButton
         >
-          失败 {{ failedCount }}
-        </UButton>
-        <UButton
-          v-if="closable"
-          color="neutral"
-          variant="ghost"
-          size="xs"
-          icon="i-lucide-x"
-          aria-label="关闭运行面板"
-          @click="emit('close')"
-        />
+        <UButton v-if="closable" v-bind="btnGhost" icon="i-lucide-x" aria-label="关闭运行面板" @click="emit('close')" />
       </div>
     </div>
 
-    <div class="split-steps">
+    <div
+      class="flex-none max-h-[36%] overflow-y-auto [scrollbar-gutter:stable] p-2 border-b border-[var(--line)] flex flex-col gap-1"
+    >
       <button
         v-for="step in visibleSteps"
         :key="step.nodeId"
         type="button"
-        class="step-item"
-        :class="{ chosen: selected === step.nodeId, failed: Boolean(step.error) }"
+        class="w-full flex items-center gap-2 px-2.5 py-[7px] rounded-lg border border-transparent text-left text-[13px] hover:bg-[var(--ui-bg-muted)] transition-colors"
+        :class="{ '!bg-[var(--ui-bg-elevated)] !border-[var(--accent)]': selected === step.nodeId }"
         @click="selected = step.nodeId"
       >
-        <span class="step-idx tabular">{{ stepIndex(step) }}</span>
-        <span class="node-icon mini-icon" :data-tone="nodeTones[step.type as FlowNode['type']]">
-          <UIcon :name="stepIcon(step)" mode="svg" />
-        </span>
-        <span class="step-name truncate">{{ stepLabel(step) }}</span>
-        <span class="step-meta muted tabular">{{ stepDuration(step) }}</span>
+        <span
+          class="w-[18px] h-[18px] rounded-full grid place-items-center text-[11px] tabular-nums shrink-0"
+          :class="step.error ? 'bg-[var(--danger-bg)] text-[var(--danger)]' : 'bg-[var(--ui-bg-muted)] dim'"
+          >{{ (props.run?.steps.findIndex((i) => i.nodeId === step.nodeId) ?? -1) + 1 }}</span
+        >
+        <span class="node-icon !w-6 !h-6 !text-[13px] !rounded-md" :data-tone="nodeTones[step.type as FlowNode['type']]"
+          ><UIcon :name="stepIcon(step)" mode="svg"
+        /></span>
+        <span class="flex-1 min-w-0 font-medium truncate">{{ stepLabel(step) }}</span>
+        <span class="text-[11px] dim tabular-nums shrink-0">{{ formatDuration(step.startedAt, step.finishedAt) }}</span>
         <UIcon
           :name="step.error ? 'i-lucide-circle-x' : 'i-lucide-circle-check'"
-          :class="step.error ? 'error-text' : 'success-text'"
+          :class="step.error ? 'text-[var(--danger)]' : 'text-[var(--success)]'"
           class="shrink-0"
         />
       </button>
-      <p v-if="!visibleSteps.length" class="muted text-xs p-3 text-center">
+      <p v-if="!visibleSteps.length" class="dim text-xs p-3 text-center">
         {{ !run ? '等待执行…' : run.status === 'running' && !run.steps.length ? '正在执行…' : '暂无符合条件的节点' }}
       </p>
     </div>
 
-    <div class="inspector-scroll split-detail">
-      <div v-if="result" class="detail-body">
-        <div class="detail-header-card">
-          <div class="detail-header-top">
-            <span class="node-icon" :data-tone="nodeTones[result.type as FlowNode['type']]">
-              <UIcon :name="stepIcon(result)" mode="svg" />
-            </span>
+    <div class="flex-1 min-h-0 overflow-auto [scrollbar-gutter:stable]">
+      <div v-if="result" class="p-3.5 flex flex-col gap-3">
+        <div class="kv-box flex flex-col gap-2">
+          <div class="flex items-center gap-2.5">
+            <span class="node-icon" :data-tone="nodeTones[result.type as FlowNode['type']]"
+              ><UIcon :name="stepIcon(result)" mode="svg"
+            /></span>
             <div class="min-w-0 flex-1">
               <strong class="block truncate">{{ stepLabel(result) }}</strong>
-              <small class="muted tabular"
-                >{{ stepDuration(result)
+              <small class="dim tabular-nums"
+                >{{ formatDuration(result.startedAt, result.finishedAt)
                 }}<template v-if="result.attempts !== undefined"> · {{ result.attempts }} 次尝试</template></small
               >
             </div>
-            <span class="status" :class="result.error ? 'danger' : 'online'">
-              {{ result.error ? '失败' : '成功' }}
-            </span>
+            <span class="status" :class="result.error ? 'danger' : 'online'">{{ result.error ? '失败' : '成功' }}</span>
           </div>
-          <div v-if="result.startedAt || result.finishedAt" class="detail-times muted tabular">
+          <div v-if="result.startedAt || result.finishedAt" class="flex gap-3 flex-wrap text-[11px] dim tabular-nums">
             <span v-if="result.startedAt">起 {{ dateTime(result.startedAt) }}</span>
             <span v-if="result.finishedAt">止 {{ dateTime(result.finishedAt) }}</span>
           </div>
         </div>
 
-        <div v-if="result.error" class="error-box">
-          <div class="box-head">
-            <span class="error-text font-semibold flex items-center gap-1">
-              <UIcon name="i-lucide-alert-circle" /> 错误信息
-            </span>
-            <UButton
-              size="xs"
-              color="neutral"
-              variant="ghost"
-              icon="i-lucide-copy"
-              @click="copyText(result.error, '错误信息')"
-            />
+        <div
+          v-if="result.error"
+          class="error-box px-3 py-2.5 rounded-[9px] bg-[var(--danger-bg)] border border-[var(--danger-border)]"
+        >
+          <div class="row-between mb-1">
+            <span class="text-[var(--danger)] font-semibold flex items-center gap-1"
+              ><UIcon name="i-lucide-alert-circle" /> 错误信息</span
+            >
+            <UButton v-bind="btnGhost" icon="i-lucide-copy" @click="copyText(result.error, '错误信息')" />
           </div>
-          <p class="error-text whitespace-pre-wrap wrap-anywhere text-xs">{{ result.error }}</p>
+          <p class="text-[var(--danger)] whitespace-pre-wrap wrap-anywhere text-xs">{{ result.error }}</p>
         </div>
 
-        <div v-if="result.notification" class="info-box">
-          <div class="box-head">
-            <span class="font-semibold flex items-center gap-1"> <UIcon name="i-lucide-bell" /> 通知内容 </span>
-          </div>
-          <div class="notif-preview">
+        <div v-if="result.notification" class="kv-box">
+          <div class="flex items-center gap-1 font-semibold mb-1"><UIcon name="i-lucide-bell" /> 通知内容</div>
+          <div class="grid gap-1 text-xs">
             <strong>{{ result.notification.title }}</strong>
-            <p class="muted whitespace-pre-wrap wrap-anywhere">{{ result.notification.body }}</p>
+            <p class="dim whitespace-pre-wrap wrap-anywhere">{{ result.notification.body }}</p>
           </div>
         </div>
 
-        <RunCallDetails v-if="result.calls?.length" :calls="result.calls" />
-        <RunIterationDetails v-if="result.iterations?.length" :iterations="result.iterations" />
+        <RunCallDetails
+          v-if="result.calls?.length || result.iterations?.length"
+          :calls="result.calls"
+          :iterations="result.iterations"
+        />
 
-        <div v-if="stepData(result) !== undefined" class="output-section">
-          <div class="output-bar">
+        <div v-if="stepData(result) !== undefined" class="flex flex-col gap-2">
+          <div class="row-between">
             <span class="font-semibold text-xs">输出数据</span>
             <div class="flex items-center gap-1">
               <UButton
@@ -276,46 +221,47 @@ async function copyText(text: string, label = '内容'): Promise<void> {
                 :color="outputMode === 'structured' ? 'primary' : 'neutral'"
                 :variant="outputMode === 'structured' ? 'soft' : 'ghost'"
                 @click="outputMode = 'structured'"
+                >结构化</UButton
               >
-                结构化
-              </UButton>
               <UButton
                 size="xs"
                 :color="outputMode === 'raw' ? 'primary' : 'neutral'"
                 :variant="outputMode === 'raw' ? 'soft' : 'ghost'"
                 @click="outputMode = 'raw'"
+                >JSON</UButton
               >
-                JSON
-              </UButton>
               <UButton
-                size="xs"
-                color="neutral"
-                variant="ghost"
+                v-bind="btnGhost"
                 icon="i-lucide-copy"
-                @click="copyText(formatJson(stepData(result)), '输出 JSON')"
+                @click="copyText(JSON.stringify(stepData(result), null, 2), '输出 JSON')"
               />
             </div>
           </div>
-
-          <div v-if="outputMode === 'structured'" class="kv-list">
+          <div v-if="outputMode === 'structured'" class="flex flex-col gap-1.5">
             <div
               v-for="field in structuredFields(result)"
               :key="field.key"
-              class="kv-item"
-              :class="{ stacked: field.complex }"
+              class="flex justify-between px-2.5 py-[7px] rounded-lg bg-[var(--ui-bg-muted)] border border-[var(--line)] text-xs"
+              :class="field.complex ? 'flex-col items-stretch gap-1.5' : 'items-baseline gap-2.5'"
             >
-              <div class="kv-key">
+              <div class="flex items-center gap-1.5 dim shrink-0">
                 <span>{{ field.label }}</span>
-                <code v-if="field.label !== field.key" class="kv-raw-key">{{ field.key }}</code>
+                <code
+                  v-if="field.label !== field.key"
+                  class="font-mono text-[10px] px-1.5 py-px rounded bg-[var(--surface)] border border-[var(--line)]"
+                  >{{ field.key }}</code
+                >
               </div>
-              <pre v-if="field.complex" class="kv-code">{{ field.display }}</pre>
-              <span v-else class="kv-val wrap-anywhere">{{ field.display }}</span>
+              <pre v-if="field.complex" class="code-box">{{ field.display }}</pre>
+              <span v-else class="font-medium text-right font-mono wrap-anywhere">{{ field.display }}</span>
             </div>
           </div>
-          <pre v-else class="result-code">{{ formatJson(stepData(result)) }}</pre>
+          <pre v-else class="mt-2.5 p-2.5 rounded-[7px] bg-[var(--ui-bg-muted)] overflow-auto text-xs font-mono">{{
+            JSON.stringify(stepData(result), null, 2)
+          }}</pre>
         </div>
       </div>
-      <div v-else class="detail-empty muted">
+      <div v-else class="h-full min-h-[140px] grid place-items-center content-center gap-2 text-xs dim">
         <UIcon
           :name="!run || run.status === 'running' ? 'i-lucide-loader-circle' : 'i-lucide-mouse-pointer-click'"
           :class="{ 'animate-spin': !run || run.status === 'running' }"
@@ -331,219 +277,3 @@ async function copyText(text: string, label = '内容'): Promise<void> {
     </div>
   </aside>
 </template>
-
-<style scoped>
-.status-inline {
-  gap: 4px;
-  padding: 2px 8px;
-  font-size: 11px;
-}
-
-.mini-icon {
-  width: 24px;
-  height: 24px;
-  font-size: 13px;
-  border-radius: 6px;
-}
-.step-idx {
-  width: 18px;
-  height: 18px;
-  border-radius: 999px;
-  display: grid;
-  place-items: center;
-  font-size: 11px;
-  color: var(--dim);
-  background: var(--ui-bg-muted);
-  flex: none;
-}
-
-.split-inspector {
-  width: 430px;
-}
-.split-steps {
-  flex: none;
-  max-height: 36%;
-  overflow-y: auto;
-  scrollbar-gutter: stable;
-  padding: 8px;
-  border-bottom: 1px solid var(--line);
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-.split-detail {
-  flex: 1;
-  min-height: 0;
-  scrollbar-gutter: stable;
-}
-
-.step-item {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 7px 9px;
-  border-radius: 8px;
-  border: 1px solid transparent;
-  text-align: left;
-  font-size: 13px;
-  transition:
-    background 0.12s,
-    border-color 0.12s;
-}
-.step-item:hover {
-  background: var(--ui-bg-muted);
-}
-.step-item.chosen {
-  background: var(--ui-bg-elevated);
-  border-color: var(--accent);
-}
-.step-item.failed .step-idx {
-  background: var(--danger-bg);
-  color: var(--danger);
-}
-.step-name {
-  flex: 1;
-  min-width: 0;
-  font-weight: 550;
-}
-.step-meta {
-  font-size: 11px;
-  flex: none;
-}
-
-.detail-body {
-  padding: 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-.detail-header-card {
-  padding: 12px;
-  border-radius: 10px;
-  background: var(--ui-bg-muted);
-  border: 1px solid var(--line);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.detail-header-top {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-.detail-times {
-  display: flex;
-  gap: 12px;
-  flex-wrap: wrap;
-  font-size: 11px;
-}
-.box-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 4px;
-}
-.error-box {
-  padding: 10px 12px;
-  border-radius: 9px;
-  background: var(--danger-bg);
-  border: 1px solid var(--danger-border);
-}
-:deep(.info-box),
-.info-box {
-  padding: 10px 12px;
-  border-radius: 9px;
-  background: var(--ui-bg-muted);
-  border: 1px solid var(--line);
-}
-.notif-preview {
-  display: grid;
-  gap: 3px;
-  font-size: 12px;
-}
-
-.output-section {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.output-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.kv-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.kv-item {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 7px 10px;
-  border-radius: 8px;
-  background: var(--ui-bg-muted);
-  border: 1px solid var(--line);
-  font-size: 12px;
-}
-.kv-item.stacked {
-  flex-direction: column;
-  align-items: stretch;
-  gap: 6px;
-}
-.kv-key {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--dim);
-  flex-shrink: 0;
-}
-.kv-raw-key {
-  font-family: Consolas, monospace;
-  font-size: 10px;
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: var(--surface);
-  border: 1px solid var(--line);
-}
-.kv-val {
-  font-weight: 550;
-  text-align: right;
-  font-family: Consolas, monospace;
-}
-:deep(.kv-code),
-.kv-code {
-  margin: 0;
-  padding: 8px;
-  border-radius: 6px;
-  background: var(--surface);
-  border: 1px solid var(--line);
-  font-family: Consolas, monospace;
-  font-size: 11px;
-  overflow: auto;
-  max-height: 240px;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-.detail-empty {
-  height: 100%;
-  min-height: 140px;
-  display: grid;
-  place-items: center;
-  align-content: center;
-  gap: 8px;
-  font-size: 12px;
-}
-
-@media (max-width: 900px) {
-  .split-inspector {
-    width: min(360px, calc(100% - 24px));
-  }
-}
-</style>

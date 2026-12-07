@@ -1,8 +1,9 @@
+import { errorMessage } from './utils'
+
 export type BatchResult = { index: number; item: unknown } & (
   | { value: unknown; error?: never }
   | { error: string; value?: never }
 )
-
 export async function collectBatch(
   items: unknown[],
   signal: AbortSignal,
@@ -18,7 +19,7 @@ export async function collectBatch(
         results[index] = { index, item, value: await run(item, index) }
       } catch (error) {
         if (signal.aborted) return
-        results[index] = { index, item, error: error instanceof Error ? error.message : String(error) }
+        results[index] = { index, item, error: errorMessage(error) }
       }
     }
   }

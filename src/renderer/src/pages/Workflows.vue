@@ -2,11 +2,10 @@
 import { computed, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useToast } from '@nuxt/ui/composables/useToast'
-import { desktop, errorMessage, useDesktop } from '../model'
+import { btnGhost, btnOut, btnOutline, desktop, errorMessage, runTask, useDesktop } from '../model'
 import { nodeIcons, nodeTones } from '../node-icons'
-import { executionEntries, inputOf, isTrigger, validateWorkflow } from '../../../shared/workflow'
+import { executionEntries, inputOf, isTrigger, validateWorkflow, type Workflow } from '../../../shared/workflow'
 import { builtinWorkflows } from '../../../shared/builtin-workflows'
-import type { Workflow } from '../../../shared/workflow'
 import CopyWorkflowDialog from '../components/CopyWorkflowDialog.vue'
 import RunEntryDialog from '../components/RunEntryDialog.vue'
 import RunResultPanel from '../components/RunResultPanel.vue'
@@ -22,29 +21,19 @@ const running = reactive(new Set<string>())
 const pending = computed(() => action.value !== undefined || toggling.value !== undefined)
 const deletion = ref<{ id: string; name: string }>()
 const copySource = ref<Workflow>()
-
 const runChoice = ref<Workflow>()
 const activeRunTask = ref<{ taskId: string; name: string }>()
 const runSelected = ref('')
 const activeRun = computed(() =>
-  activeRunTask.value ? store.data?.runs.find((item) => item.taskId === activeRunTask.value?.taskId) : undefined
+  activeRunTask.value ? store.data?.runs.find((i) => i.taskId === activeRunTask.value?.taskId) : undefined
 )
-const triggers = (flow: Workflow) => flow.nodes.filter(isTrigger)
-const validationErrors = computed(() => {
-  const workflows = store.data?.workflows ?? []
-  return new Map(workflows.map((flow) => [flow.id, validateWorkflow(flow)]))
-})
 
 async function run(flow: Workflow, entryNodeId?: string): Promise<void> {
-  if (pending.value || running.has(flow.id) || validationErrors.value.get(flow.id)) return
-  if (!entryNodeId && executionEntries(flow).length > 1) {
-    runChoice.value = flow
-    return
-  }
-  const { id } = flow
-  running.add(id)
+  if (pending.value || running.has(flow.id) || validateWorkflow(flow)) return
+  if (!entryNodeId && executionEntries(flow).length > 1) return void (runChoice.value = flow)
+  running.add(flow.id)
   try {
-    const taskId = await desktop.run(id, undefined, undefined, entryNodeId)
+    const taskId = await desktop.run(flow.id, undefined, undefined, entryNodeId)
     if (taskId) {
       activeRunTask.value = { taskId, name: flow.name }
       runSelected.value = ''
@@ -53,110 +42,70 @@ async function run(flow: Workflow, entryNodeId?: string): Promise<void> {
   } catch (cause) {
     toast.add({ title: errorMessage(cause), color: 'error' })
   } finally {
-    running.delete(id)
+    running.delete(flow.id)
   }
 }
 
-function runFrom(entryNodeId: string): void {
-  if (runChoice.value) void run(runChoice.value, entryNodeId)
+const toggleEnabled = (flow: Workflow, invalid: boolean) => {
+  if (!pending.value && !running.has(flow.id) && (flow.enabled || !invalid))
+    void runTask(toggling, flow.id, () => desktop.enable(flow.id, !flow.enabled).then(() => store.refresh()), toast)
 }
-
-async function toggleEnabled(flow: Workflow): Promise<void> {
-  if (pending.value || running.has(flow.id) || (!flow.enabled && validationErrors.value.get(flow.id))) return
-  toggling.value = flow.id
-  try {
-    await desktop.enable(flow.id, !flow.enabled)
-    await store.refresh()
-  } catch (cause) {
-    toast.add({ title: errorMessage(cause), color: 'error' })
-  } finally {
-    toggling.value = undefined
-  }
-}
-
-function requestDeletion(flow: Workflow): void {
-  if (pending.value || flow.enabled || running.has(flow.id)) return
-  deletion.value = { id: flow.id, name: flow.name }
-}
-
-function closeDeletion(): void {
-  if (!pending.value) deletion.value = undefined
-}
-
-async function confirmDeletion(): Promise<void> {
-  const current = deletion.value
-  if (pending.value || !current) return
-  action.value = 'remove'
-  try {
-    await desktop.remove(current.id)
-    deletion.value = undefined
-    await store.refresh()
-  } catch (cause) {
-    toast.add({ title: errorMessage(cause), color: 'error' })
-  } finally {
-    action.value = undefined
-  }
-}
-
-async function create(ai = false): Promise<void> {
-  if (pending.value) return
-  action.value = ai ? 'generate' : 'new'
-  try {
-    const flow = ai
-      ? await desktop.generate(prompt.value)
-      : {
-          id: crypto.randomUUID(),
-          name: '未命名流程',
-          nodes: [],
-          edges: [],
-          enabled: false
-        }
-    if (!ai) await desktop.save(flow)
-    await store.refresh()
-    await router.push({ name: 'editor', params: { id: flow.id } })
-  } catch (cause) {
-    toast.add({ title: errorMessage(cause), color: 'error' })
-  } finally {
-    action.value = undefined
-  }
-}
-
-function requestCopy(source: Workflow): void {
-  if (!pending.value) copySource.value = source
-}
+const confirmDeletion = () =>
+  deletion.value &&
+  !pending.value &&
+  runTask(
+    action,
+    'remove',
+    async () => {
+      await desktop.remove(deletion.value!.id)
+      deletion.value = undefined
+      await store.refresh()
+    },
+    toast
+  )
+const create = (ai = false) =>
+  !pending.value &&
+  runTask(
+    action,
+    ai ? 'generate' : 'new',
+    async () => {
+      const flow = ai
+        ? await desktop.generate(prompt.value)
+        : { id: crypto.randomUUID(), name: '未命名流程', nodes: [], edges: [], enabled: false }
+      if (!ai) await desktop.save(flow)
+      await store.refresh()
+      await router.push({ name: 'editor', params: { id: flow.id } })
+    },
+    toast
+  )
 
 const flowSearch = ref('')
 const flowSections = computed(() => {
   const q = flowSearch.value.trim().toLowerCase()
   return [
-    { id: 'owned-workflows', name: '自有流程', builtin: false, workflows: store.data?.workflows ?? [] },
-    { id: 'builtin-workflows', name: '系统内置', builtin: true, workflows: builtinWorkflows }
-  ].map(({ workflows, ...section }) => ({
-    ...section,
-    count: workflows.length,
-    workflows: workflows.filter((flow) => flow.name.toLowerCase().includes(q))
+    { id: 'owned-workflows', name: '自有流程', builtin: false, list: store.data?.workflows ?? [] },
+    { id: 'builtin-workflows', name: '系统内置', builtin: true, list: builtinWorkflows }
+  ].map(({ list, ...sec }) => ({
+    ...sec,
+    count: list.length,
+    items: list
+      .filter((f) => f.name.toLowerCase().includes(q))
+      .map((flow) => ({
+        flow,
+        triggers: flow.nodes.filter(isTrigger),
+        error: validateWorkflow(flow)
+      }))
   }))
 })
 </script>
 
 <template>
   <main class="page">
-    <div class="page-heading">
+    <div class="row-between mb-[22px] gap-4">
       <h1>流程</h1>
-      <div class="actions">
-        <UInput
-          v-model="flowSearch"
-          size="sm"
-          icon="i-lucide-search"
-          placeholder="筛选流程..."
-          class="flow-search-input"
-        />
-        <UButton
-          color="neutral"
-          variant="outline"
-          icon="i-lucide-sparkles"
-          :disabled="pending"
-          @click="aiOpen = !aiOpen"
+      <div class="row">
+        <UInput v-model="flowSearch" size="sm" icon="i-lucide-search" placeholder="筛选流程..." class="w-[210px]" />
+        <UButton v-bind="btnOut" icon="i-lucide-sparkles" :disabled="pending" @click="aiOpen = !aiOpen"
           >AI 生成</UButton
         >
         <UButton icon="i-lucide-plus" :loading="action === 'new'" :disabled="pending" @click="create()"
@@ -164,11 +113,14 @@ const flowSections = computed(() => {
         >
       </div>
     </div>
-    <div v-if="aiOpen" class="surface ai-panel">
-      <div class="section-title"><UIcon name="i-lucide-sparkles" /> AI 生成流程</div>
+
+    <div v-if="aiOpen" class="surface stack gap-[11px] p-5 mb-[18px]">
+      <div class="row font-bold text-base">
+        <UIcon name="i-lucide-sparkles" class="text-[var(--accent)]" /> AI 生成流程
+      </div>
       <label for="prompt">流程需求</label>
-      <UTextarea id="prompt" v-model="prompt" :rows="4" :maxlength="8000" class="full-width" />
-      <div class="actions">
+      <UTextarea id="prompt" v-model="prompt" :rows="4" :maxlength="8000" class="w-full" />
+      <div class="row">
         <UButton :loading="action === 'generate'" :disabled="pending || !prompt.trim()" @click="create(true)"
           >生成草稿</UButton
         >
@@ -177,80 +129,70 @@ const flowSections = computed(() => {
     </div>
 
     <section
-      v-for="{ id, name, builtin, count, workflows } in flowSections"
-      :key="id"
-      class="flow-grid flow-section"
-      :aria-labelledby="id"
+      v-for="sec in flowSections"
+      :key="sec.id"
+      class="grid grid-cols-[repeat(auto-fill,minmax(290px,1fr))] gap-4 [&+&]:mt-7"
+      :aria-labelledby="sec.id"
     >
-      <h2 :id="id" class="flow-section-heading">{{ name }} <span class="muted">{{ count }} 条</span></h2>
-      <article v-for="flow in workflows" :key="flow.id" class="flow-grid-card surface">
-        <RouterLink :to="{ name: 'editor', params: { id: flow.id } }" class="flow-grid-card-body">
-          <div class="flow-grid-card-top">
-            <span
-              class="node-icon"
-              :data-tone="triggers(flow).length === 1 ? nodeTones[triggers(flow)[0].type] : undefined"
-            >
-              <UIcon
-                :name="triggers(flow).length === 1 ? nodeIcons[triggers(flow)[0].type] : 'i-lucide-workflow'"
-                mode="svg"
-              />
-            </span>
-            <div class="actions">
-              <span v-if="builtin" class="status">内置只读</span>
-              <span v-if="validationErrors.get(flow.id)" class="status danger" :title="validationErrors.get(flow.id)">
-                配置无效
-              </span>
-              <span v-if="triggers(flow).length" class="status" :class="{ online: flow.enabled }">{{
+      <h2 :id="sec.id" class="col-span-full flex items-baseline gap-2">
+        {{ sec.name }} <span class="dim text-[13px] font-normal">{{ sec.count }} 条</span>
+      </h2>
+      <article v-for="{ flow, triggers, error } in sec.items" :key="flow.id" class="card-flow">
+        <RouterLink :to="{ name: 'editor', params: { id: flow.id } }" class="flex-1 p-4 flex flex-col gap-2.5">
+          <div class="row-between">
+            <span class="node-icon" :data-tone="triggers.length === 1 ? nodeTones[triggers[0].type] : undefined"
+              ><UIcon :name="triggers.length === 1 ? nodeIcons[triggers[0].type] : 'i-lucide-workflow'" mode="svg"
+            /></span>
+            <div class="row">
+              <span v-if="sec.builtin" class="status">内置只读</span>
+              <span v-if="error" class="status danger" :title="error">配置无效</span>
+              <span v-if="triggers.length" class="status" :class="{ online: flow.enabled }">{{
                 flow.enabled ? '运行中' : '已停用'
               }}</span>
             </div>
           </div>
-          <h3 class="flow-grid-name" :title="flow.name">{{ flow.name }}</h3>
-          <div class="flow-grid-meta muted">
-            <span v-if="triggers(flow).length">{{ triggers(flow).length }} 个触发器</span>
-            <span v-if="triggers(flow).length">·</span>
+          <h3 class="text-[15px] font-[650] truncate" :title="flow.name">{{ flow.name }}</h3>
+          <div class="flex items-center gap-1.5 text-xs dim">
+            <template v-if="triggers.length"><span>{{ triggers.length }} 个触发器</span><span>·</span></template>
             <span>{{ flow.nodes.length }} 个节点</span>
           </div>
         </RouterLink>
-        <div class="flow-grid-card-footer">
+        <div class="flow-foot">
           <UButton
-            v-if="!builtin && !inputOf(flow)?.fields.length"
-            color="neutral"
-            variant="outline"
-            size="xs"
+            v-if="!sec.builtin && !inputOf(flow)?.fields.length"
+            v-bind="btnOutline"
             icon="i-lucide-play"
             :aria-label="'手动运行流程 ' + flow.name"
             :loading="running.has(flow.id)"
-            :disabled="pending || running.has(flow.id) || Boolean(validationErrors.get(flow.id))"
+            :disabled="pending || running.has(flow.id) || Boolean(error)"
             @click="run(flow)"
             >运行</UButton
           >
           <UButton
-            v-if="!builtin && triggers(flow).length"
+            v-if="!sec.builtin && triggers.length"
             :color="flow.enabled ? 'success' : 'neutral'"
             variant="soft"
             size="xs"
             :icon="flow.enabled ? 'i-lucide-pause' : 'i-lucide-power'"
             :aria-label="(flow.enabled ? '停用流程 ' : '启用流程 ') + flow.name"
-            :disabled="pending || running.has(flow.id) || (!flow.enabled && Boolean(validationErrors.get(flow.id)))"
+            :disabled="pending || running.has(flow.id) || (!flow.enabled && Boolean(error))"
             :loading="toggling === flow.id"
-            @click="toggleEnabled(flow)"
+            @click="toggleEnabled(flow, Boolean(error))"
             >{{ flow.enabled ? '停用' : '启用' }}</UButton
           >
-          <div class="ml-auto actions">
+          <div class="ml-auto row">
             <UButton
-              color="neutral"
-              variant="ghost"
-              size="xs"
+              v-bind="btnGhost"
               icon="i-lucide-copy"
               :aria-label="'复制流程 ' + flow.name"
               title="复制流程"
               :disabled="pending"
-              @click="requestCopy(flow)"
-              ><template v-if="builtin">复制</template></UButton
+              @click="!pending && (copySource = flow)"
             >
+              <template v-if="sec.builtin">复制</template>
+            </UButton>
             <UButton
-              v-if="!builtin"
+              v-if="!sec.builtin"
               color="error"
               variant="ghost"
               size="xs"
@@ -258,49 +200,42 @@ const flowSections = computed(() => {
               :aria-label="'删除流程 ' + flow.name"
               :title="flow.enabled ? '请先停用流程' : '删除流程'"
               :disabled="pending || flow.enabled || running.has(flow.id)"
-              @click="requestDeletion(flow)"
+              @click="
+                !pending && !flow.enabled && !running.has(flow.id) && (deletion = { id: flow.id, name: flow.name })
+              "
             />
           </div>
         </div>
       </article>
-      <p v-if="!workflows.length" class="flow-section-empty muted">
-        {{ flowSearch.trim() ? '没有匹配的流程' : '暂无' + name }}
+      <p v-if="!sec.items.length" class="col-span-full dim">
+        {{ flowSearch.trim() ? '没有匹配的流程' : '暂无' + sec.name }}
       </p>
     </section>
+
     <RunResultPanel
       v-if="activeRunTask"
       v-model:selected="runSelected"
-      class="workflows-run-panel"
+      class="!fixed !top-16 !right-3 !bottom-3.5 !z-30"
       :run="activeRun"
       :title="activeRun?.name ?? activeRunTask.name"
       closable
       show-status
       @close="activeRunTask = undefined"
     />
-    <RunEntryDialog :graph="runChoice" @select="runFrom" @close="runChoice = undefined" />
+    <RunEntryDialog :graph="runChoice" @select="runChoice && run(runChoice, $event)" @close="runChoice = undefined" />
     <CopyWorkflowDialog :source="copySource" :disabled="pending" @close="copySource = undefined" />
     <UModal
       :open="Boolean(deletion)"
       :close="!pending"
       :dismissible="!pending"
       title="删除流程"
-      :description="deletion ? '删除「' + deletion.name + '」后无法恢复。' : undefined"
-      @update:open="!$event && closeDeletion()"
+      :description="deletion ? `删除「${deletion.name}」后无法恢复。` : undefined"
+      @update:open="!$event && !pending && (deletion = undefined)"
     >
       <template #footer>
-        <UButton color="neutral" variant="outline" :disabled="pending" @click="closeDeletion">取消</UButton>
+        <UButton v-bind="btnOut" :disabled="pending" @click="!pending && (deletion = undefined)">取消</UButton>
         <UButton color="error" :loading="action === 'remove'" @click="confirmDeletion">确认删除</UButton>
       </template>
     </UModal>
   </main>
 </template>
-
-<style scoped>
-.workflows-run-panel {
-  position: fixed;
-  top: 64px;
-  right: 12px;
-  bottom: 14px;
-  z-index: 30;
-}
-</style>

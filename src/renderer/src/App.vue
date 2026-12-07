@@ -24,50 +24,59 @@ watch(
   },
   { immediate: true, flush: 'sync' }
 )
-let unsubscribe: (() => void) | undefined
-let unlistenNavigate: (() => void) | undefined
-
+const cleanups: (() => void)[] = []
 onMounted(() => {
-  unsubscribe = desktop.subscribe(store.refresh)
-  unlistenNavigate = desktop.onNavigate((path) => {
-    void router.push(path)
-  })
+  cleanups.push(
+    desktop.subscribe(store.refresh),
+    desktop.onNavigate((path) => void router.push(path))
+  )
   void store.refresh()
 })
-onUnmounted(() => {
-  unsubscribe?.()
-  unlistenNavigate?.()
-})
+onUnmounted(() => cleanups.forEach((fn) => fn()))
 </script>
 
 <template>
   <UApp :toaster="{ duration: 3000, max: 3, position: 'bottom-right' }">
-    <div class="shell">
-      <header class="topbar">
-        <RouterLink to="/" class="brand" aria-label="KHooks 首页">
-          <img class="brand-mark" :src="appIcon" alt="" width="26" height="26" />
-          <span>KHooks</span>
+    <div class="h-screen flex flex-col overflow-hidden isolate">
+      <header
+        class="topbar flex-none min-h-[52px] flex items-center justify-between gap-4 px-5 border-b border-[var(--line)] bg-[var(--surface)]"
+      >
+        <RouterLink
+          to="/"
+          class="inline-flex items-center gap-[9px] text-base font-bold tracking-[-0.035em]"
+          aria-label="KHooks 首页"
+        >
+          <img class="flex-none" :src="appIcon" alt="" width="26" height="26" /><span>KHooks</span>
         </RouterLink>
-        <nav aria-label="主导航" class="navigation">
+        <nav aria-label="主导航" class="seg-group rounded-[10px]">
           <RouterLink
             v-for="item in navItems"
             :key="item.to"
             :to="item.to"
-            :class="{ active: (item.match as readonly string[]).includes(String(route.name ?? '')) }"
+            class="flex items-center gap-1.5 px-[13px] py-[5px] rounded-[7px] text-[13px] font-[560] hover:text-[var(--ui-text-highlighted)]"
+            :class="
+              (item.match as readonly string[]).includes(String(route.name ?? ''))
+                ? 'bg-[var(--surface)] text-[var(--ui-text-highlighted)] shadow-[0_1px_3px_rgb(0_0_0/8%)]'
+                : 'dim'
+            "
           >
-            <UIcon :name="item.icon" /> {{ item.label }}
+            <UIcon
+              :name="item.icon"
+              :class="
+                (item.match as readonly string[]).includes(String(route.name ?? '')) ? 'text-[var(--accent)]' : ''
+              "
+            />
+            {{ item.label }}
             <span
               v-if="item.to === '/settings' && store.data?.update.state === 'downloaded'"
-              class="nav-dot"
+              class="w-1.5 h-1.5 rounded-full bg-[var(--accent)] flex-none"
               aria-label="有可安装的新版本"
             />
           </RouterLink>
         </nav>
-        <div class="topbar-spacer" />
+        <div class="w-[138px] shrink-0" />
       </header>
-      <div v-if="store.data" class="shell-content">
-        <RouterView />
-      </div>
+      <div v-if="store.data" class="flex-1 min-h-0 overflow-auto bg-[var(--ui-bg-muted)]"><RouterView /></div>
     </div>
   </UApp>
 </template>
